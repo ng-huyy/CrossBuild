@@ -52,7 +52,7 @@ val BuildMess = ""
 val workspaceRoot = listOf(rootDir, rootDir.parentFile)
     .firstOrNull { it.resolve("windows/RemoteKeys/manifest.json").isFile || it.resolve("windows/manifest.json").isFile }
     ?: rootDir
-val androidProjectDir = if (workspaceRoot.resolve("Android/manifest.json").isFile) workspaceRoot.resolve("Android") else workspaceRoot
+val androidProjectDir = if (workspaceRoot.resolve("android/manifest.json").isFile) workspaceRoot.resolve("android") else workspaceRoot
 
 fun incrementAndroidVersion(androidDir: File) {
     val manifestFile = androidDir.resolve("manifest.json")
@@ -599,8 +599,6 @@ fun deployLegacyWindowsDistribution(workspace: File) {
         "https://apps.vnapps.com/update/" + manifest.applicationId + "/details/update"), manifest.applicationId)
 }
 
-    .map { windowsDir.resolve(it) }.firstOrNull { it.isFile }
-
 // Task declarations
 tasks.withType<org.gradle.api.tasks.wrapper.Wrapper>().configureEach {
     enabled = false
@@ -622,7 +620,7 @@ tasks.register("project-init") {
         check(deployDir.isDirectory || deployDir.mkdirs()) { "Cannot create ${deployDir.absolutePath}" }
         listOf(
             "exe.txt" to "Chưa có token deploy exe",
-            "android.txt" to "Chưa có token deploy Android",
+            "apk.txt" to "Chưa có token deploy APK",
             "uwpbundle.txt" to "Chưa có token deploy UWP Update",
             "uwpzip.txt" to "Chưa có token deploy UWP Update"
         ).forEach { (name, warning) ->
@@ -639,19 +637,19 @@ tasks.register("IncVersion") {
     doLast { incrementAndroidVersion(androidProjectDir) }
 }
 
-tasks.register("apk-deploy") {
+tasks.register("apk") {
     group = "distribution"
     description = "Increment the Android version, build the APK and upload it to VNApps."
     doLast {
         val androidDir = androidProjectDir
         val workspace = androidDir.parentFile
         check(androidDir.isDirectory && workspace.resolve("build-tools/build.gradle.kts").isFile) {
-            "Run apk-deploy with build-tools/build.gradle.kts from the workspace root."
+            "Run apk with build-tools/build.gradle.kts from the workspace root."
         }
-        val keyFile = workspace.resolve("deploy/android.txt")
-        check(keyFile.isFile) { "Missing deploy/android.txt" }
+        val keyFile = workspace.resolve("deploy/apk.txt")
+        check(keyFile.isFile) { "Missing deploy/apk.txt" }
         val token = keyFile.readText(Charsets.UTF_8).trim()
-        check(token.isNotEmpty()) { "deploy/android.txt is empty" }
+        check(token.isNotEmpty()) { "deploy/apk.txt is empty" }
         val androidManifest = androidDir.resolve("manifest.json")
         fun readManifest(): Map<*, *> = groovy.json.JsonSlurper().parse(androidManifest) as? Map<*, *>
             ?: error("Invalid Android manifest")
@@ -871,6 +869,7 @@ var windowsUploadedInThisRun = false
 val windowsDir = workspaceRoot.resolve("windows")
 
 val windowsProjectBuild = listOf("build.gradle.kts", "gradle.build.kts")
+    .map { windowsDir.resolve(it) }.firstOrNull { it.isFile }
 
 val windowsProjectBuildTask = tasks.register<GradleBuild>("windowsProjectBuild") {
     onlyIf { windowsProjectBuild != null }
