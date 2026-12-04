@@ -113,18 +113,3 @@ static const unsigned long Build = 15;
 
 `build` là số nguyên không âm trong phạm vi `unsigned long` của VC14. Đọc trực tiếp từ manifest; không suy ra build từ thành phần thứ ba của version.
 
-## Task Gradle vc-innit
-
-Task nằm trong `build.gradle.kts` ở gốc. Chạy từ thư mục gốc:
-
-```text
-gradle vc-innit
-```
-
-Với RemoteKeys, task đọc `windows/RemoteKeys/manifest.json` và tạo hoặc cập nhật hai header trong `windows/RemoteKeys`. Task kiểm tra ID, version và build trước khi ghi, chỉ ghi lại file nếu nội dung thay đổi.
-
-Task chỉ đồng bộ thông tin phiên bản: không tăng version/build, không dọn `dist`, không biên dịch, không tạo Setup và không deploy. Tên task chuẩn là `vc-innit`; `windows-version` là alias tương thích.
-
-Visual Studio và đường build VC14 trực tiếp gọi `vc-innit` trước biên dịch. Pipeline `windows`/`windows-setup` sinh header trước khi gọi MSBuild và đặt `RemoteKeysVersionGenerated=true` để tránh gọi Gradle lồng nhau.
-
-Khi đóng gói, phiên bản trong EXE x86, EXE x64, Setup và manifest phải khớp. Gradle phải từ chối đóng gói hoặc deploy nếu phát hiện lệch phiên bản.
