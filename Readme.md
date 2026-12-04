@@ -1,9 +1,19 @@
-# Cấu trúc build tools
+# Cấu trúc CrossBuild
 
+Version 1.1.5
+
+## Cài đặt crossbuild ở dự án:
+```
+Ở root dự án dùng lệnh. Yêu cầu cài sẵn gradle 8.x và gradle command đã sẵn sàng. gradle --version
+git submodule add https://github.com/ng-huyy/CrossBuild.git build-tools
+```
+
+## Thư mục:
 ```text
    root:
       -> build-tools: Chứa công cụ build 
-      -> windows -> build.gradle.kts: Công cụ build cho ứng dụng windows -> task: windows
+      -> windows -> build.gradle.kts: Công cụ build cho ứng dụng Windows C++ -> task: windows
+      -> flutter -> build.gradle.kts: Công cụ build Flutter Windows -> task: flutter-windows
                  -> C++, C# Desktop project
                  -> installer: Inno setup iss script
 
@@ -27,19 +37,13 @@ Key deploy Google Play Store nằm ở trên thư mục dự án:
 ```
 # Task:
 
-+ project-init: khởi tạo cấu trúc thư mục chuẩn
-+ window: deploy window app
-+ uwp: deploy uwp app
-
-Chạy từ thư mục gốc của repository bằng Gradle đã cài trên máy:
-
 ```powershell
-gradle -p build-tools buildUwp  # Chỉ build gói UWP
+gradle -p build-tools windows   # Build và deploy gói Windows C++
+gradle -p build-tools fluter-windows   # Build và deploy gói flutter windows
+gradle -p build-tools fluter-linux   # Build và deploy gói flutter linux zip
 gradle -p build-tools uwp      # Build và deploy gói UWP
+gradle -p build-tools apk      # Build và deploy gói APK
 ```
-
-Task `buildUwp` dọn `uwp/{project}/AppPackages`, tăng version trong `uwp/manifest.json`, đồng bộ ba phần version vào `Package.appxmanifest` và giữ nguyên revision thứ tư. Sau build, task xác nhận bundle trong thư mục `_Test`, chép `readme.txt` và `huongdan.txt` vào đó trước khi nén nội dung thành ZIP, đưa ra hai tệp `uwp/{project}/AppPackages/{applicationId}-{version}.appxbundle` và `uwp/{project}/AppPackages/{applicationId}-{version}.zip`, rồi xóa thư mục `_Test`. Task `uwp` deploy bundle bằng `deploy/uwp.txt` và ZIP bằng `deploy/uwpzip.txt`.
-
 
 # Quy định phiên bản cho dự án VC14
 

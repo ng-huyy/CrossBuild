@@ -1,5 +1,6 @@
-//version 1.1.4
+//version 1.1.5
 // Windows: gradle windows|
+// This project uses the installed Gradle. Do not generate Wrapper files.
 import org.apache.tools.ant.taskdefs.condition.Os
 import java.io.File
 import java.util.Properties
@@ -38,9 +39,9 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.AtomicMoveNotSupportedException
 import javax.xml.parsers.DocumentBuilderFactory
 
-// This project uses the installed Gradle; do not generate Wrapper files.
- /*** version 1.1 ****/
-/*** this is for android ***/
+import groovy.json.JsonOutput
+import java.io.IOException
+import java.util.Locale
 
 var buildtime = java.text.SimpleDateFormat("HH:mm dd/MM/yy").format(java.util.Date())
 var buildNumber = 1
@@ -53,6 +54,7 @@ val workspaceRoot = listOf(rootDir, rootDir.parentFile)
     .firstOrNull {
         it.resolve("windows/RemoteKeys/manifest.json").isFile ||
             it.resolve("windows/manifest.json").isFile ||
+            it.resolve("flutter/windows/manifest.json").isFile ||
             it.resolve("uwp/manifest.json").isFile
     }
     ?: rootDir
@@ -358,7 +360,7 @@ fun generateWindowsBuildInfo(workspace: File): WindowsManifest {
 }
 
 fun cleanWindowsDist(workspace: File): File {
-    val root = workspace.toPath().toRealPath()
+    val root = workspaceRoot.toPath().toRealPath()
     val dist = root.resolve("dist").toAbsolutePath().normalize()
     check(dist.parent == root && dist.fileName.toString() == "dist") { "Invalid dist location." }
     if (Files.exists(dist, NOFOLLOW_LINKS)) {
@@ -528,7 +530,7 @@ fun windowsSha256(file: File): String {
 }
 
 fun verifyWindowsDistribution(workspace: File): File {
-    val root = workspace.toPath().toRealPath()
+    val root = workspaceRoot.toPath().toRealPath()
     val dist = root.resolve("dist")
     check(Files.isDirectory(dist, NOFOLLOW_LINKS) && dist.toRealPath() == dist) { "Missing or redirected dist." }
     val source = readWindowsManifest(workspace.resolve("windows/RemoteKeys/manifest.json"))
@@ -947,6 +949,254 @@ tasks.register("vc-innit") {
     description = "Generate the C++ and RC version headers from the current Windows manifest without incrementing."
     doLast { generateWindowsBuildInfo(workspaceRoot) }
 }
+
+tasks.register("flutter-windows") {
+    group = "distribution"
+    description = "Build and upload the Flutter Windows installer to VNApps."
+
+    doLast {
+        check(System.getProperty("os.name").startsWith("Windows")) {
+            "This task requires Windows."
+        }
+
+        fun step(index: Int, description: String, action: () -> Unit) {
+            val start = System.nanoTime()
+            logger.lifecycle("")
+            logger.lifecycle("[{}/8] {}", index, description)
+            val result = runCatching(action)
+            val seconds = String.format(Locale.ROOT, "%.1f", (System.nanoTime() - start) / 1e9)
+            result.fold(
+                onSuccess = { logger.lifecycle("[{}/8] Completed in {} s", index, seconds) },
+                onFailure = { error ->
+                    logger.error("[{}/8] FAILED after {} s: {}", index, seconds, error.message ?: error.javaClass.simpleName)
+                    throw GradleException("Flutter Windows step $index failed: ${error.message ?: error.javaClass.simpleName}", error)
+                },
+            )
+        }
+
+        fun runAndLog(processBuilder: ProcessBuilder, name: String) {
+            logger.lifecycle("  Working directory: {}", processBuilder.directory())
+            logger.lifecycle("  Command: {}", processBuilder.command().joinToString(" "))
+            logger.lifecycle("  Live output from {} follows:", name)
+            val process = processBuilder.redirectErrorStream(true).start()
+            process.inputStream.bufferedReader().use { reader ->
+                val line = StringBuilder()
+                while (true) {
+                    val codePoint = reader.read()
+                    if (codePoint < 0) break
+                    when (codePoint.toChar()) {
+                        '\r', '\n' -> {
+                            if (line.isNotEmpty()) {
+                                logger.lifecycle("    {}", line.toString())
+                                line.setLength(0)
+                            }
+                        }
+                        else -> line.append(codePoint.toChar())
+                    }
+                }
+                if (line.isNotEmpty()) logger.lifecycle("    {}", line.toString())
+            }
+            val exitCode = process.waitFor()
+            check(exitCode == 0) { "$name failed (exit code $exitCode)." }
+            logger.lifecycle("  {} exited successfully (code 0).", name)
+        }
+
+        val deployKeyFile = workspaceRoot.resolve("deploy/exe.txt")
+        logger.lifecycle("[Preflight] Checking VNApps upload token: {}", deployKeyFile.absolutePath)
+        if (!deployKeyFile.isFile) {
+            throw GradleException(
+                "Flutter Windows release stopped before changing versions or building: " +
+                    "VNApps upload token file is missing at ${deployKeyFile.absolutePath}. " +
+                    "Create this file and add the upload token, then rerun :flutter-windows."
+            )
+        }
+        val deployToken = deployKeyFile.readText().trim()
+        if (deployToken.isEmpty()) {
+            throw GradleException(
+                "Flutter Windows release stopped before changing versions or building: " +
+                    "VNApps upload token file is empty at ${deployKeyFile.absolutePath}. " +
+                    "Add the upload token, then rerun :flutter-windows."
+            )
+        }
+
+        val installerScript = workspaceRoot.resolve("flutter/windows/LaunchConfig.iss")
+        val flutterProject = workspaceRoot.resolve("flutter")
+        val pubspecFile = flutterProject.resolve("pubspec.yaml")
+        val manifestFile = flutterProject.resolve("windows/manifest.json")
+        val releaseDir = flutterProject.resolve("build/windows/x64/runner/Release")
+        val compiler = File("""C:\Program Files (x86)\Inno Setup 6\ISCC.exe""")
+        check(installerScript.isFile) { "Missing $installerScript" }
+        check(manifestFile.isFile) { "Missing $manifestFile" }
+        check(pubspecFile.isFile) { "Missing $pubspecFile" }
+        check(compiler.isFile) { "Missing $compiler" }
+
+        val flutterBin = (
+            listOfNotNull(System.getenv("FLUTTER_ROOT")?.let { File(it, "bin") }) +
+                System.getenv("PATH").orEmpty().split(File.pathSeparatorChar)
+                    .filter { it.isNotBlank() }.map { File(it.trim('"')) } +
+                File("""C:\Apps\flutter\bin""")
+            ).firstOrNull { it.resolve("flutter.bat").isFile }
+            ?: error("Cannot find flutter.bat. Set FLUTTER_ROOT or add Flutter to PATH.")
+
+        val manifest = JsonSlurper().parse(manifestFile) as? Map<*, *>
+            ?: error("Expected a JSON object in $manifestFile.")
+        val applicationId = manifest["applicationId"] as? String
+            ?: error("Missing applicationId in $manifestFile.")
+        check(Regex("[A-Za-z0-9._-]+").matches(applicationId)) {
+            "Invalid applicationId in $manifestFile."
+        }
+        val currentVersion = manifest["version"] as? String
+            ?: error("Missing version in $manifestFile.")
+        check(Regex("""\d+\.\d+\.\d+""").matches(currentVersion)) {
+            "Expected a three-part version (major.minor.build) in $manifestFile."
+        }
+        val components = currentVersion.split('.').toMutableList()
+        val nextBuild = Math.addExact(components[2].toInt(), 1)
+        components[2] = nextBuild.toString()
+        val nextVersion = components.joinToString(".")
+        val flutterVersion = "$nextVersion+$nextBuild"
+        logger.lifecycle("Flutter Windows release: {} -> {}", currentVersion, nextVersion)
+        logger.lifecycle("Flutter project: {}", flutterProject.absolutePath)
+        logger.lifecycle("Installer script: {}", installerScript.absolutePath)
+        val pubspec = pubspecFile.readText()
+        val pubspecVersionLine = Regex("""(?m)^version:[ \t]+(['"]?)(\d+\.\d+\.\d+(?:\+\d+)?)\1(?=[ \t]*(?:#|\r?$))""")
+        val pubspecVersion = pubspecVersionLine.findAll(pubspec).toList().singleOrNull()?.groups?.get(2)
+            ?: error("Expected exactly one version in $pubspecFile.")
+
+        val original = installerScript.readText()
+        val versionLine = Regex("""(?m)^([ \t]*#define[ \t]+AppVersion[ \t]+")(\d+\.\d+\.\d+)(")""")
+        val version = versionLine.findAll(original).toList().singleOrNull()
+            ?: error("Expected exactly one AppVersion definition in flutter/windows/LaunchConfig.iss.")
+
+        val root = workspaceRoot.toPath().toRealPath()
+        val dist = root.resolve("dist")
+        logger.lifecycle("Installer output: {}", dist.toAbsolutePath())
+        val distEntries = if (Files.exists(dist, NOFOLLOW_LINKS)) {
+            check(Files.isDirectory(dist, NOFOLLOW_LINKS) && dist.toRealPath() == dist) {
+                "Refusing to clean a redirected or invalid dist directory: $dist"
+            }
+            Files.walk(dist).use { paths ->
+                paths.toList().also { entries ->
+                    check(entries.all { it.startsWith(dist) && it.toRealPath() == it }) {
+                        "Refusing to clean dist because it contains a redirected path."
+                    }
+                }
+            }
+        } else {
+            emptyList()
+        }
+
+        step(1, "Update Windows manifest: $currentVersion -> $nextVersion") {
+            val updated = manifest + mapOf("version" to nextVersion, "build" to nextBuild)
+            manifestFile.writeText(JsonOutput.prettyPrint(JsonOutput.toJson(updated)) + "\n")
+        }
+        step(2, "Sync Inno Setup AppVersion: ${version.groupValues[2]} -> $nextVersion") {
+            installerScript.writeText(
+                original.replaceRange(
+                    version.range,
+                    version.groupValues[1] + nextVersion + version.groupValues[3],
+                ),
+            )
+        }
+        step(3, "Sync Flutter pubspec version: ${pubspecVersion.value} -> $flutterVersion") {
+            pubspecFile.writeText(pubspec.replaceRange(pubspecVersion.range, flutterVersion))
+        }
+        step(4, "Clean $dist") {
+            distEntries.asReversed().filter { it != dist }.forEach { Files.delete(it) }
+            Files.createDirectories(dist)
+        }
+        step(5, "Run flutter build windows --release") {
+            val cmakeBuild = flutterProject.resolve("build/windows/x64")
+            val cmakeCache = cmakeBuild.resolve("CMakeCache.txt")
+            if (cmakeCache.isFile) {
+                val entries = cmakeCache.readLines()
+                    .filter { it.startsWith("CMAKE_CACHEFILE_DIR:INTERNAL=") || it.startsWith("CMAKE_HOME_DIRECTORY:INTERNAL=") }
+                    .associate { it.substringBefore('=') to it.substringAfter('=') }
+                fun matchesPath(value: String?, expected: File): Boolean =
+                    value != null && File(value).absoluteFile.normalize().path
+                        .equals(expected.absoluteFile.normalize().path, ignoreCase = true)
+
+                if (!matchesPath(entries["CMAKE_CACHEFILE_DIR:INTERNAL"], cmakeBuild) ||
+                    !matchesPath(entries["CMAKE_HOME_DIRECTORY:INTERNAL"], flutterProject.resolve("windows"))) {
+                    val buildPath = cmakeBuild.toPath().toAbsolutePath().normalize()
+                    check(Files.isDirectory(buildPath, NOFOLLOW_LINKS) && buildPath.toRealPath() == buildPath) {
+                        "Refusing to clean a redirected CMake build directory: $buildPath"
+                    }
+                    val paths = Files.walk(buildPath).use { it.toList() }
+                    check(paths.all { it.startsWith(buildPath) && it.toRealPath() == it }) {
+                        "Refusing to clean CMake build directory because it contains a redirected path."
+                    }
+                    logger.lifecycle("Removing Windows CMake cache from another project location: {}", buildPath)
+                    paths.asReversed().forEach { Files.delete(it) }
+                }
+            }
+            val flutter = ProcessBuilder("cmd.exe", "/d", "/c", "flutter.bat", "build", "windows", "--release")
+                .directory(flutterProject)
+            flutter.environment()["PATH"] = flutterBin.absolutePath + File.pathSeparator +
+                System.getenv("PATH").orEmpty()
+            runAndLog(flutter, "Flutter build")
+        }
+        step(6, "Copy Windows manifest into $releaseDir") {
+            check(releaseDir.resolve("launch_config.exe").isFile) {
+                "Missing Windows release executable in $releaseDir."
+            }
+            manifestFile.copyTo(releaseDir.resolve("manifest.json"), overwrite = true)
+        }
+        step(7, "Run Inno Setup: ${installerScript.name}") {
+            runAndLog(
+                ProcessBuilder(compiler.absolutePath, installerScript.absolutePath, "/O" + dist.toAbsolutePath().toString()).directory(workspaceRoot),
+                "Inno Setup",
+            )
+        }
+        step(8, "Upload Windows installer to VNApps") {
+            val installer = dist.resolve("$applicationId-$nextVersion.exe")
+            check(Files.isRegularFile(installer)) { "Installer not found: $installer" }
+
+            val boundary = "LaunchConfig-${UUID.randomUUID()}"
+            val body = HttpRequest.BodyPublishers.concat(
+                HttpRequest.BodyPublishers.ofString(
+                    "--$boundary\r\n" +
+                        "Content-Disposition: form-data; name=\"package\"; filename=\"${installer.fileName}\"\r\n" +
+                        "Content-Type: application/octet-stream\r\n\r\n",
+                ),
+                HttpRequest.BodyPublishers.ofFile(installer),
+                HttpRequest.BodyPublishers.ofString("\r\n--$boundary--\r\n"),
+            )
+            val token = URLEncoder.encode(deployToken, Charsets.UTF_8)
+            val request = HttpRequest.newBuilder(
+                URI.create("https://apps.vnapps.com/update/$applicationId/details/update?t=$token"),
+            )
+                .timeout(Duration.ofMinutes(10))
+                .header("Content-Type", "multipart/form-data; boundary=$boundary")
+                .POST(body)
+                .build()
+            val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build()
+            val response = try {
+                client.send(request, HttpResponse.BodyHandlers.ofString())
+            } catch (_: IOException) {
+                error("VNApps upload failed: network or connection error.")
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                error("VNApps upload was interrupted.")
+            }
+            check(response.statusCode() == 200) {
+                "VNApps upload failed (HTTP ${response.statusCode()}): ${response.body().take(500)}"
+            }
+            val confirmation = runCatching {
+                JsonSlurper().parseText(response.body()) as? Map<*, *>
+            }.getOrNull()
+            check(confirmation?.get("ok") == true && confirmation["applicationId"] == applicationId) {
+                "VNApps did not confirm the upload."
+            }
+            logger.lifecycle("VNApps upload succeeded: {}", installer.fileName)
+        }
+        logger.lifecycle("")
+        logger.lifecycle("Flutter Windows release completed successfully.")
+        logger.lifecycle("Version: {}", nextVersion)
+        logger.lifecycle("Installer: {}", dist.resolve("$applicationId-$nextVersion.exe"))
+    }
+}
+
 
 tasks.register("windows-version") {
     group = "distribution"
