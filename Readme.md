@@ -1,10 +1,13 @@
 # Cấu trúc CrossBuild
 
+[English](Readme.en.md) | [Tiếng Việt](Readme.md)
+
 Version 1.1.5
 
 ## Cài đặt crossbuild ở dự án:
 ```
-Ở root dự án dùng lệnh. Yêu cầu cài sẵn gradle 8.x và gradle command đã sẵn sàng. gradle --version
+//Yêu cầu cài sẵn gradle 8.x và gradle command đã sẵn sàng. Thử với gradle --version
+
 git submodule add https://github.com/ng-huyy/CrossBuild.git build-tools
 ```
 
@@ -12,17 +15,17 @@ git submodule add https://github.com/ng-huyy/CrossBuild.git build-tools
 ```text
    root:
       -> build-tools: Chứa công cụ build 
+
       -> windows -> build.gradle.kts: Công cụ build cho ứng dụng Windows C++ -> task: windows
-      -> flutter -> build.gradle.kts: Công cụ build Flutter Windows -> task: flutter-windows
-                 -> C++, C# Desktop project
-                 -> installer: Inno setup iss script
+
+      -> flutter -> windows: chứa cấu hình build 
+                        -> manifest.json
+                           -> file .iss đầu tiên ở đây sẽ được dùng để build setup ra /dist của dự án phục vụ deploy
 
       -> uwp     -> build.gradle.kts: Build cho uwp 
       -> uwp-res -> Tài nguyên cho uwp
       -> uwp-store: Chứ bản build dành cho phân phối Windows Store
-      
-      -> linux   -> hiện tại chúng tôi chưa có kế hoạch gì với linux, các dự án trước đây đã bị ngưng tại thời vô thời hạn.
-     
+ 
       -> android 
                  -> app: Module chính chứa source code và hỗ trợ dài hạn, lts
                  -> global: Bản phát hành chính thức cho Google Play

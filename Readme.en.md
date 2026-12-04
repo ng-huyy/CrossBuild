@@ -1,5 +1,7 @@
 # CrossBuild Structure
 
+[English](Readme.en.md) | [Tiếng Việt](Readme.md)
+
 Version 1.1.5
 
 ## Installing CrossBuild in a project
@@ -16,15 +18,13 @@ git submodule add https://github.com/ng-huyy/CrossBuild.git build-tools
 root:
   -> build-tools: Build tools
   -> windows -> build.gradle.kts: Build tools for the Windows C++ application -> task: windows
-  -> flutter -> build.gradle.kts: Build tools for the Flutter Windows application -> task: flutter-windows
-             -> C++, C# desktop projects
-             -> installer: Inno Setup script
+  -> flutter -> windows: Flutter Windows build configuration
+                        -> manifest.json
+                        -> The first .iss file in this directory is used to build the installer in the project root's /dist directory for deployment.
 
   -> uwp     -> build.gradle.kts: UWP build
   -> uwp-res -> UWP resources
   -> uwp-store: Store distribution build
-
-  -> linux   -> No current plans for Linux; previous projects have been suspended indefinitely.
 
   -> android
              -> app: Main module containing source code with long-term support (LTS)

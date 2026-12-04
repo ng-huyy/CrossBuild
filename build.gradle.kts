@@ -255,7 +255,7 @@ fun uploadVnappsPackage(upload: VnappsUpload, applicationId: String) {
     val file = upload.file
     check(file.length() in 1..(1024L * 1024 * 1024)) { "Invalid file size: ${file.name}" }
     check(file.name.none { it == '\r' || it == '\n' || it == '"' || it == '\\' }) { "Invalid package filename" }
-    val boundary = "RemoteUnlock-${UUID.randomUUID()}"
+    val boundary = "CrossBuild-${UUID.randomUUID()}"
     val body = HttpRequest.BodyPublishers.concat(
         HttpRequest.BodyPublishers.ofString(
             "--$boundary\r\nContent-Disposition: form-data; name=\"package\"; filename=\"${file.name}\"\r\n" +
@@ -716,7 +716,7 @@ tasks.register("apk") {
                 filename.none { it == '\r' || it == '\n' || it == '"' || it == '\\' || it == '/' }) { "Invalid APK filename" }
         val apk = outputDir.resolve(filename)
         check(apk.isFile && apk.length() in 1..(1024L * 1024 * 1024)) { "APK missing or invalid: $filename" }
-        val boundary = "RemoteUnlock-${UUID.randomUUID()}"
+        val boundary = "CrossBuild-${UUID.randomUUID()}"
         val body = HttpRequest.BodyPublishers.concat(
             HttpRequest.BodyPublishers.ofString(
                 "--$boundary\r\nContent-Disposition: form-data; name=\"package\"; filename=\"$filename\"\r\nContent-Type: application/octet-stream\r\n\r\n",
@@ -1019,22 +1019,29 @@ tasks.register("flutter-windows") {
             )
         }
 
-        val installerScript = workspaceRoot.resolve("flutter/windows/LaunchConfig.iss")
         val flutterProject = workspaceRoot.resolve("flutter")
+        val windowsDir = flutterProject.resolve("windows")
+        val installerScript = windowsDir.listFiles()
+            ?.filter { it.isFile && it.extension.equals("iss", ignoreCase = true) }
+            ?.sortedBy { it.name }
+            ?.firstOrNull()
+            ?: error("No Inno Setup (.iss) script found in $windowsDir.")
         val pubspecFile = flutterProject.resolve("pubspec.yaml")
         val manifestFile = flutterProject.resolve("windows/manifest.json")
         val releaseDir = flutterProject.resolve("build/windows/x64/runner/Release")
-        val compiler = File("""C:\Program Files (x86)\Inno Setup 6\ISCC.exe""")
-        check(installerScript.isFile) { "Missing $installerScript" }
+        val compilerCandidates = listOf(
+            File("""C:\Program Files (x86)\Inno Setup 6\ISCC.exe"""),
+            File("""C:\Program Files\Inno Setup 6\ISCC.exe"""),
+        )
+        val compiler = compilerCandidates.firstOrNull { it.isFile }
+            ?: error("Inno Setup compiler not found. Checked: ${compilerCandidates.joinToString()}")
         check(manifestFile.isFile) { "Missing $manifestFile" }
         check(pubspecFile.isFile) { "Missing $pubspecFile" }
-        check(compiler.isFile) { "Missing $compiler" }
 
         val flutterBin = (
             listOfNotNull(System.getenv("FLUTTER_ROOT")?.let { File(it, "bin") }) +
                 System.getenv("PATH").orEmpty().split(File.pathSeparatorChar)
-                    .filter { it.isNotBlank() }.map { File(it.trim('"')) } +
-                File("""C:\Apps\flutter\bin""")
+                    .filter { it.isNotBlank() }.map { File(it.trim('"')) }
             ).firstOrNull { it.resolve("flutter.bat").isFile }
             ?: error("Cannot find flutter.bat. Set FLUTTER_ROOT or add Flutter to PATH.")
 
@@ -1066,7 +1073,7 @@ tasks.register("flutter-windows") {
         val original = installerScript.readText()
         val versionLine = Regex("""(?m)^([ \t]*#define[ \t]+AppVersion[ \t]+")(\d+\.\d+\.\d+)(")""")
         val version = versionLine.findAll(original).toList().singleOrNull()
-            ?: error("Expected exactly one AppVersion definition in flutter/windows/LaunchConfig.iss.")
+            ?: error("Expected exactly one AppVersion definition in $installerScript.")
 
         val root = workspaceRoot.toPath().toRealPath()
         val dist = root.resolve("dist")
@@ -1137,9 +1144,6 @@ tasks.register("flutter-windows") {
             runAndLog(flutter, "Flutter build")
         }
         step(6, "Copy Windows manifest into $releaseDir") {
-            check(releaseDir.resolve("launch_config.exe").isFile) {
-                "Missing Windows release executable in $releaseDir."
-            }
             manifestFile.copyTo(releaseDir.resolve("manifest.json"), overwrite = true)
         }
         step(7, "Run Inno Setup: ${installerScript.name}") {
@@ -1152,7 +1156,7 @@ tasks.register("flutter-windows") {
             val installer = dist.resolve("$applicationId-$nextVersion.exe")
             check(Files.isRegularFile(installer)) { "Installer not found: $installer" }
 
-            val boundary = "LaunchConfig-${UUID.randomUUID()}"
+            val boundary = "CrossBuild-${UUID.randomUUID()}"
             val body = HttpRequest.BodyPublishers.concat(
                 HttpRequest.BodyPublishers.ofString(
                     "--$boundary\r\n" +
