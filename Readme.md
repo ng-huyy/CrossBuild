@@ -39,8 +39,8 @@ Key deploy Google Play Store nằm ở trên thư mục dự án:
 
 ```powershell
 gradle -p build-tools windows   # Build và deploy gói Windows C++
-gradle -p build-tools fluter-windows   # Build và deploy gói flutter windows
-gradle -p build-tools fluter-linux   # Build và deploy gói flutter linux zip
+gradle -p build-tools flutter-windows   # Build và deploy gói flutter windows
+gradle -p build-tools flutter-linux   # Build và deploy gói flutter linux zip
 gradle -p build-tools uwp      # Build và deploy gói UWP
 gradle -p build-tools apk      # Build và deploy gói APK
 ```
