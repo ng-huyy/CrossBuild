@@ -20,6 +20,7 @@
 
       -> deploy  -> exe.txt: key deploy file cài đặt exe (windows).
                  -> uwp.txt: key cho deploy uwp (appxbundle)
+                 -> uwpzip.txt: key cho deploy gói ZIP UWP
 
 Key deploy Google Play Store nằm ở trên thư mục dự án: 
   ../vnapps-publish.json
@@ -29,6 +30,15 @@ Key deploy Google Play Store nằm ở trên thư mục dự án:
 + project-init: khởi tạo cấu trúc thư mục chuẩn
 + window: deploy window app
 + uwp: deploy uwp app
+
+Chạy từ thư mục gốc của repository bằng Gradle đã cài trên máy:
+
+```powershell
+gradle -p build-tools buildUwp  # Chỉ build gói UWP
+gradle -p build-tools uwp      # Build và deploy gói UWP
+```
+
+Task `buildUwp` dọn `uwp/{project}/AppPackages`, tăng version trong `uwp/manifest.json`, đồng bộ ba phần version vào `Package.appxmanifest` và giữ nguyên revision thứ tư. Sau build, task xác nhận bundle trong thư mục `_Test`, chép `readme.txt` và `huongdan.txt` vào đó trước khi nén nội dung thành ZIP, đưa ra hai tệp `uwp/{project}/AppPackages/{applicationId}-{version}.appxbundle` và `uwp/{project}/AppPackages/{applicationId}-{version}.zip`, rồi xóa thư mục `_Test`. Task `uwp` deploy bundle bằng `deploy/uwp.txt` và ZIP bằng `deploy/uwpzip.txt`.
 
 
 # Quy định phiên bản cho dự án VC14

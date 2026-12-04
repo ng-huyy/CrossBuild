@@ -1,4 +1,4 @@
-//version 1.1.3 2026-12-03 19:57:27 UTC+07:00
+//version 1.1.4
 // Windows: gradle windows|
 import org.apache.tools.ant.taskdefs.condition.Os
 import java.io.File
@@ -50,7 +50,11 @@ val isWindows = Os.isFamily(Os.FAMILY_WINDOWS)
 val BuildMess = ""
 
 val workspaceRoot = listOf(rootDir, rootDir.parentFile)
-    .firstOrNull { it.resolve("windows/RemoteKeys/manifest.json").isFile || it.resolve("windows/manifest.json").isFile }
+    .firstOrNull {
+        it.resolve("windows/RemoteKeys/manifest.json").isFile ||
+            it.resolve("windows/manifest.json").isFile ||
+            it.resolve("uwp/manifest.json").isFile
+    }
     ?: rootDir
 val androidProjectDir = if (workspaceRoot.resolve("android/manifest.json").isFile) workspaceRoot.resolve("android") else workspaceRoot
 
@@ -94,11 +98,8 @@ data class VnappsUpload(val file: File, val token: String, val endpoint: String)
 
 fun findUwpProject(root: File): Pair<File, File> {
     val uwpDir = root.resolve("uwp")
-    val solutions = uwpDir.listFiles()?.filter { it.isFile && it.extension.equals("sln", true) }?.sortedBy { it.name }.orEmpty()
-    check(solutions.size == 1) {
-        "Expected exactly one UWP solution in $uwpDir; found ${solutions.size}: ${solutions.joinToString { it.name }}"
-    }
-    val solution = solutions.single()
+    val solution = uwpDir.listFiles()?.filter { it.isFile && it.extension.equals("sln", true) }?.sortedBy { it.name }?.firstOrNull()
+        ?: error("No UWP solution (*.sln) found in $uwpDir")
     val projectDir = uwpDir.resolve(solution.nameWithoutExtension)
     check(projectDir.isDirectory) { "Missing UWP project folder matching ${solution.name}: $projectDir" }
     return solution to projectDir
@@ -140,7 +141,36 @@ fun checkedTree(directory: Path): List<Path> {
     }
 }
 
-fun incrementUwpVersion(projectDir: Path): String {
+fun incrementUwpManifestVersion(root: File): Pair<String, String> {
+    val manifest = root.resolve("uwp/manifest.json")
+    check(manifest.isFile) { "Missing UWP manifest: $manifest" }
+    val data = JsonSlurper().parse(manifest) as? Map<*, *> ?: error("Invalid UWP manifest: $manifest")
+    val version = data["version"] as? String ?: error("UWP version is missing from $manifest")
+    val parts = version.split('.').map { it.toIntOrNull() ?: error("Invalid UWP version: $version") }.toMutableList()
+    check(parts.size == 3 && parts.all { it in 0..65535 } && parts[2] < 65535) {
+        "UWP version must have three components and be incrementable: $version"
+    }
+    parts[2]++
+    val updatedVersion = parts.joinToString(".")
+    val updated = linkedMapOf<Any?, Any?>().apply { putAll(data) }
+    updated["version"] = updatedVersion
+    // UWP build code is the third version component.
+    updated["build"] = parts[2]
+    val now = Instant.now().toString()
+    updated["time"] = now
+    if (updated.containsKey("updatedAt")) updated["updatedAt"] = now
+    val output = groovy.json.JsonBuilder(updated).toPrettyString() + "\n"
+    val temporary = Files.createTempFile(manifest.toPath().parent, ".uwp-manifest-", ".tmp")
+    try {
+        Files.write(temporary, output.toByteArray(StandardCharsets.UTF_8))
+        try { Files.move(temporary, manifest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING) }
+        catch (_: AtomicMoveNotSupportedException) { Files.move(temporary, manifest.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+    } finally { Files.deleteIfExists(temporary) }
+    println("UWP manifest version: $version -> $updatedVersion")
+    return version to updatedVersion
+}
+
+fun updateUwpPackageVersion(projectDir: Path, oldVersion: String, version: String): String {
     val manifest = projectDir.resolve("Package.appxmanifest")
     check(Files.isRegularFile(manifest, NOFOLLOW_LINKS) && !Files.isSymbolicLink(manifest)) {
         "Missing or redirected UWP package manifest: $manifest"
@@ -148,10 +178,17 @@ fun incrementUwpVersion(projectDir: Path): String {
     val text = String(Files.readAllBytes(manifest), StandardCharsets.UTF_8)
     val pattern = Regex("(<Identity\\b[^>]*?\\bVersion\\s*=\\s*\")([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+)(\")")
     val match = pattern.findAll(text).toList().singleOrNull() ?: error("Expected exactly one UWP Identity version.")
-    val parts = match.groupValues[2].split('.').map { it.toIntOrNull() ?: error("Invalid UWP version") }.toMutableList()
-    check(parts.all { it in 0..65535 } && parts[2] < 65535) { "UWP version cannot be incremented." }
-    val oldVersion = match.groupValues[2]
-    parts[2]++
+    val packageParts = match.groupValues[2].split('.').map { it.toIntOrNull() ?: error("Invalid UWP package version") }
+    val versionParts = version.split('.').map { it.toIntOrNull() ?: error("Invalid UWP manifest version") }
+    check(packageParts.size == 4 && versionParts.size == 3 && packageParts.all { it in 0..65535 }) {
+        "Invalid UWP package or manifest version."
+    }
+    val oldParts = oldVersion.split('.').map { it.toIntOrNull() ?: error("Invalid previous UWP manifest version") }
+    check(oldParts.size == 3 && packageParts.take(3) == oldParts) {
+        "UWP package and manifest versions do not match before increment: ${match.groupValues[2]} and $oldVersion"
+    }
+    val previousPackageVersion = match.groupValues[2]
+    val parts = versionParts + packageParts[3]
     val newVersion = parts.joinToString(".")
     val versionRange = match.groups[2]!!.range
     val updated = text.replaceRange(versionRange, newVersion)
@@ -161,7 +198,7 @@ fun incrementUwpVersion(projectDir: Path): String {
         try { Files.move(temporary, manifest, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING) }
         catch (_: AtomicMoveNotSupportedException) { Files.move(temporary, manifest, StandardCopyOption.REPLACE_EXISTING) }
     } finally { Files.deleteIfExists(temporary) }
-    println("UWP package version: $oldVersion -> $newVersion")
+    println("UWP package version: $previousPackageVersion -> $newVersion")
     return newVersion
 }
 
@@ -171,6 +208,8 @@ fun prepareUwpUploads(root: File): Pair<VnappsUpload, VnappsUpload> {
     val data = JsonSlurper().parse(manifest) as? Map<*, *> ?: error("Invalid UWP manifest")
     val applicationId = data["applicationId"] as? String ?: error("UWP applicationId is missing")
     check(Regex("[A-Za-z0-9._-]+").matches(applicationId)) { "Invalid UWP applicationId" }
+    val version3 = data["version"] as? String ?: error("UWP version is missing")
+    check(Regex("\\d+\\.\\d+\\.\\d+").matches(version3)) { "Invalid UWP version: $version3" }
 
     val (solution, projectDir) = findUwpProject(root)
     val packageManifest = projectDir.resolve("Package.appxmanifest")
@@ -184,22 +223,17 @@ fun prepareUwpUploads(root: File): Pair<VnappsUpload, VnappsUpload> {
         ?: error("UWP package identity is missing")
     val version = identity.attributes.getNamedItem("Version")?.nodeValue ?: error("UWP package version is missing")
     check(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+").matches(version)) { "Invalid UWP package version" }
-    val versionInName = Regex("(?:^|[_-])${Regex.escape(version)}(?:[_-]|\\.)", RegexOption.IGNORE_CASE)
+    check(version.startsWith("$version3.")) { "Package version $version does not match UWP manifest version $version3." }
 
     println("UWP application: $applicationId; package version: $version")
     val packages = projectDir.resolve("AppPackages")
     println("Checking UWP package directory: $packages")
     check(packages.isDirectory) { "AppPackages does not exist: $packages. Create the UWP package first." }
-    val zip = packages.listFiles()?.filter { it.isFile && it.extension.equals("zip", true) }.orEmpty()
-    check(zip.size == 1) { "Expected exactly one ZIP directly in $packages; found ${zip.size}: ${zip.joinToString { it.name }}" }
-    val folders = packages.listFiles()?.filter { it.isDirectory }.orEmpty()
-    check(folders.size == 1) { "Expected exactly one package subfolder in $packages; found ${folders.size}: ${folders.joinToString { it.name }}" }
-    val bundle = folders.single().listFiles()?.filter { it.isFile && it.extension.equals("appxbundle", true) }.orEmpty()
-    check(bundle.size == 1) { "Expected exactly one APPXBUNDLE in ${folders.single()}; found ${bundle.size}: ${bundle.joinToString { it.name }}" }
-    check(versionInName.containsMatchIn(zip.single().name) && versionInName.containsMatchIn(bundle.single().name)) {
-        "ZIP and APPXBUNDLE filenames must match package version $version."
-    }
-    for (file in listOf(zip.single(), bundle.single())) {
+    val zip = packages.resolve("$applicationId-$version3.zip")
+    val bundle = packages.resolve("$applicationId-$version3.appxbundle")
+    check(zip.isFile) { "Staged UWP ZIP not found: $zip" }
+    check(bundle.isFile) { "Staged UWP APPXBUNDLE not found: $bundle" }
+    for (file in listOf(zip, bundle)) {
         check(file.length() in 1..(1024L * 1024 * 1024)) { "Invalid file size: ${file.name}" }
         check(file.name.none { it == '\r' || it == '\n' || it == '"' || it == '\\' }) { "Invalid package filename" }
     }
@@ -208,11 +242,11 @@ fun prepareUwpUploads(root: File): Pair<VnappsUpload, VnappsUpload> {
         check(file.isFile) { "Missing deploy/$name" }
         return file.readText(Charsets.UTF_8).trim().also { check(it.isNotEmpty()) { "deploy/$name is empty" } }
     }
-    println("Validated ZIP: ${zip.single().absolutePath} (${zip.single().length()} bytes)")
-    println("Validated APPXBUNDLE: ${bundle.single().absolutePath} (${bundle.single().length()} bytes)")
+    println("Validated ZIP: ${zip.absolutePath} (${zip.length()} bytes)")
+    println("Validated APPXBUNDLE: ${bundle.absolutePath} (${bundle.length()} bytes)")
     val base = "https://apps.vnapps.com/update/$applicationId/details/"
-    return VnappsUpload(zip.single(), token("uwpzip.txt"), base + "install") to
-        VnappsUpload(bundle.single(), token("uwpbundle.txt"), base + "update")
+    return VnappsUpload(zip, token("uwpzip.txt"), base + "install") to
+        VnappsUpload(bundle, token("uwp.txt"), base + "update")
 }
 
 fun uploadVnappsPackage(upload: VnappsUpload, applicationId: String) {
@@ -621,7 +655,7 @@ tasks.register("project-init") {
         listOf(
             "exe.txt" to "Chưa có token deploy exe",
             "apk.txt" to "Chưa có token deploy APK",
-            "uwpbundle.txt" to "Chưa có token deploy UWP Update",
+            "uwp.txt" to "Chưa có token deploy UWP Update",
             "uwpzip.txt" to "Chưa có token deploy UWP Update"
         ).forEach { (name, warning) ->
             val tokenFile = deployDir.resolve(name)
@@ -765,7 +799,7 @@ tasks.register("global-bundle") {
 
 tasks.register("buildUwp") {
     group = "distribution"
-    description = "Build and ZIP the signed UWP sideload package using Visual Studio 2015."
+    description = "Build the UWP sideload package, create its ZIP, and stage both files in AppPackages."
     doLast {
         check(System.getProperty("os.name").startsWith("Windows", true)) { "UWP packaging requires Windows." }
         val msbuild = findMsbuild2015()
@@ -774,13 +808,47 @@ tasks.register("buildUwp") {
         val projectDir = projectFolder.toPath().toAbsolutePath().normalize()
         check(projectDir.startsWith(root) && projectDir.toRealPath() == projectDir) { "Redirected project directory: $projectDir" }
         val packages = projectDir.resolve("AppPackages")
+
+        val appManifest = workspaceRoot.resolve("uwp/manifest.json")
+        check(appManifest.isFile) { "Missing UWP manifest: $appManifest" }
+        val manifestData = JsonSlurper().parse(appManifest) as? Map<*, *> ?: error("Invalid UWP manifest: $appManifest")
+        val applicationId = manifestData["applicationId"] as? String ?: error("UWP applicationId is missing.")
+        check(Regex("[A-Za-z0-9._-]+").matches(applicationId)) { "Invalid UWP applicationId: $applicationId" }
+        val currentVersion = manifestData["version"] as? String ?: error("UWP version is missing.")
+        val currentParts = currentVersion.split('.').map { it.toIntOrNull() ?: error("Invalid UWP version: $currentVersion") }
+        check(currentParts.size == 3 && currentParts.all { it in 0..65535 } && currentParts[2] < 65535) {
+            "UWP version must have three components and be incrementable: $currentVersion"
+        }
+        val packageReadmes = listOf(
+            workspaceRoot.resolve("build-tools/res-uwp/readme.txt"),
+            workspaceRoot.resolve("build-tools/res-uwp/huongdan.txt")
+        )
+        packageReadmes.forEach { file ->
+            check(Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) && !Files.isSymbolicLink(file.toPath())) {
+                "Missing or redirected UWP readme: $file"
+            }
+        }
+        val packageManifest = projectDir.resolve("Package.appxmanifest")
+        check(Files.isRegularFile(packageManifest, NOFOLLOW_LINKS) && !Files.isSymbolicLink(packageManifest)) {
+            "Missing or redirected UWP package manifest: $packageManifest"
+        }
+        val packageManifestText = String(Files.readAllBytes(packageManifest), StandardCharsets.UTF_8)
+        val identityPattern = Regex("<Identity\\b[^>]*?\\bVersion\\s*=\\s*\"([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+)\"")
+        val packageVersion = identityPattern.findAll(packageManifestText).toList().singleOrNull()?.groupValues?.get(1)
+            ?: error("Expected exactly one UWP Identity version in $packageManifest")
+        val packageParts = packageVersion.split('.').map { it.toIntOrNull() ?: error("Invalid UWP package version: $packageVersion") }
+        check(packageParts.take(3) == currentParts && packageParts.all { it in 0..65535 }) {
+            "Package.appxmanifest version $packageVersion does not match uwp/manifest.json version $currentVersion"
+        }
+
         if (Files.exists(packages, NOFOLLOW_LINKS)) {
             val entries = checkedTree(packages)
             logger.lifecycle("[1/4] Cleaning {}", packages)
             entries.asReversed().filter { it != packages }.forEach { Files.delete(it) }
         } else Files.createDirectory(packages)
 
-        incrementUwpVersion(projectDir)
+        val (oldVersion, version) = incrementUwpManifestVersion(workspaceRoot)
+        val version4 = updateUwpPackageVersion(projectDir, oldVersion, version)
 
         val process = ProcessBuilder(
             msbuild.absolutePath, solution.absolutePath,
@@ -798,19 +866,36 @@ tasks.register("buildUwp") {
         build.inputStream.bufferedReader().useLines { lines -> lines.forEach { logger.lifecycle(it) } }
         check(build.waitFor() == 0) { "UWP package build failed." }
 
-        val folders = packages.toFile().listFiles()?.filter { it.isDirectory && it.name.endsWith("_Test", true) }.orEmpty()
-        check(folders.size == 1) { "Expected one sideload package folder; found ${folders.size}." }
-        val folder = folders.single().toPath().toAbsolutePath().normalize()
-        check(folder.parent == packages) { "Unexpected package folder: $folder" }
-        val entries = checkedTree(folder)
-        check(entries.any { Files.isRegularFile(it, NOFOLLOW_LINKS) && it.fileName.toString().endsWith(".appxbundle", true) }) {
-            "No APPXBUNDLE found in $folder"
+        val expectedTestName = "${projectFolder.name}_${version4}_Test"
+        val folder = packages.resolve(expectedTestName).toAbsolutePath().normalize()
+        check(Files.isDirectory(folder, NOFOLLOW_LINKS) && !Files.isSymbolicLink(folder)) {
+            "Expected sideload package folder: $folder"
         }
-        val archive = packages.resolve(folder.fileName.toString() + ".zip")
+        check(folder.parent == packages) { "Unexpected package folder: $folder" }
+        checkedTree(folder)
+        val bundlePrefix = "${projectFolder.name}_${version4}_"
+        val sourceBundles = folder.toFile().listFiles()?.filter {
+            it.isFile && it.name.startsWith(bundlePrefix, true) && it.extension.equals("appxbundle", true)
+        }.orEmpty()
+        check(sourceBundles.size == 1) {
+            "Expected one ${bundlePrefix}*.appxbundle in $folder; found ${sourceBundles.size}."
+        }
+        packageReadmes.forEach { source ->
+            Files.copy(source.toPath(), folder.resolve(source.name), StandardCopyOption.REPLACE_EXISTING)
+        }
+        val entries = checkedTree(folder)
+        check(entries.any { it.toFile() == sourceBundles.single() }) {
+            "The APPXBUNDLE changed or disappeared while staging readmes in $folder."
+        }
+        val bundleName = "$applicationId-$version.appxbundle"
+        val stagedBundle = packages.resolve(bundleName)
+        Files.copy(sourceBundles.single().toPath(), stagedBundle, StandardCopyOption.REPLACE_EXISTING)
+        val archive = packages.resolve("$applicationId-$version.zip")
         logger.lifecycle("[3/4] Creating ZIP: {}", archive)
         ZipOutputStream(Files.newOutputStream(archive, StandardOpenOption.CREATE_NEW)).use { zip ->
             for (entry in entries) {
-                val name = folder.parent.relativize(entry).toString().replace('\\', '/')
+                if (entry == folder) continue
+                val name = folder.relativize(entry).toString().replace('\\', '/')
                 if (Files.isDirectory(entry, NOFOLLOW_LINKS)) {
                     zip.putNextEntry(ZipEntry("$name/")); zip.closeEntry()
                 } else {
@@ -819,8 +904,22 @@ tasks.register("buildUwp") {
                 }
             }
         }
-        //logger.lifecycle("Opening {}", packages)
-        //ProcessBuilder("explorer.exe", packages.toString()).start()
+        check(Files.isRegularFile(stagedBundle, NOFOLLOW_LINKS) && Files.size(stagedBundle) > 0L) {
+            "Staged APPXBUNDLE is missing or empty: $stagedBundle"
+        }
+        check(Files.isRegularFile(archive, NOFOLLOW_LINKS) && Files.size(archive) > 0L) {
+            "UWP ZIP is missing or empty: $archive"
+        }
+        val remainingEntries = checkedTree(folder)
+        remainingEntries.asReversed().forEach { Files.delete(it) }
+        val finalArtifacts = setOf(stagedBundle.toAbsolutePath().normalize(), archive.toAbsolutePath().normalize())
+        val packageEntries = checkedTree(packages)
+        packageEntries.asReversed().filter { it != packages && it.toAbsolutePath().normalize() !in finalArtifacts }
+            .forEach { Files.delete(it) }
+        check(packages.toFile().listFiles()?.map { it.toPath().toAbsolutePath().normalize() }?.toSet() == finalArtifacts) {
+            "AppPackages must contain only the staged APPXBUNDLE and ZIP."
+        }
+        logger.lifecycle("UWP package ready: {} and {}", stagedBundle, archive)
     }
 }
 
@@ -835,6 +934,12 @@ tasks.register("uwp-deploy") {
         uploadVnappsPackage(zip, appId)
         uploadVnappsPackage(bundle, appId)
     }
+}
+
+tasks.register("uwp") {
+    group = "distribution"
+    description = "Build the UWP sideload package and deploy it to VNApps."
+    dependsOn("uwp-deploy")
 }
 
 tasks.register("vc-innit") {

@@ -1,0 +1,2 @@
+Bạn cần nhấp phải vào Add-AppDevPackage.ps1 chọn Run With PowerShell và bật chế độ nhà phát triển.
+Sau đó nhập Yes, ứng dụng sẽ được cài. Tìm ứng dụng ở Menu Start menu nếu quá trình thành công.
