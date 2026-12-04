@@ -1,3 +1,5 @@
+//version 1.1.3 2026-12-03 19:57:27 UTC+07:00
+// Windows: gradle windows|
 import org.apache.tools.ant.taskdefs.condition.Os
 import java.io.File
 import java.util.Properties
@@ -35,6 +37,8 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.StandardCopyOption
 import java.nio.file.AtomicMoveNotSupportedException
 import javax.xml.parsers.DocumentBuilderFactory
+
+// This project uses the installed Gradle; do not generate Wrapper files.
  /*** version 1.1 ****/
 /*** this is for android ***/
 
@@ -45,112 +49,10 @@ var localVersion = "$buildMajor.${buildNumber}"
 val isWindows = Os.isFamily(Os.FAMILY_WINDOWS)
 val BuildMess = ""
 
-val androidProjectDir = if (project.projectDir.resolve("Android/manifest.json").isFile) project.projectDir.resolve("Android") else project.projectDir
-
-tasks.register("project-init") {
-    group = "setup"
-    description = "Remove root Gradle wrapper files and initialize deploy token files."
-    doLast {
-        val workspace = rootProject.projectDir
-        listOf("gradle", "gradlew.bat", "gradlew").forEach { name ->
-            val path = workspace.resolve(name)
-            if (Files.exists(path.toPath(), NOFOLLOW_LINKS)) {
-                check(project.delete(path)) { "Cannot delete ${path.absolutePath}" }
-            }
-        }
-
-        val deployDir = workspace.resolve("deploy")
-        check(deployDir.isDirectory || deployDir.mkdirs()) { "Cannot create ${deployDir.absolutePath}" }
-        listOf(
-            "exe.txt" to "Chưa có token deploy exe",
-            "android.txt" to "Chưa có token deploy Android",
-            "uwpbundle.txt" to "Chưa có token deploy UWP Update",
-            "uwpzip.txt" to "Chưa có token deploy UWP Update"
-        ).forEach { (name, warning) ->
-            val tokenFile = deployDir.resolve(name)
-            if (!tokenFile.exists() && tokenFile.createNewFile()) {
-                logger.lifecycle("\u001B[31m${warning}\u001B[0m")
-            }
-            check(tokenFile.isFile) { "Not a file: ${tokenFile.absolutePath}" }
-        }
-    }
-}
-
-tasks.register("IncVersion") {
-    doLast { incrementAndroidVersion(androidProjectDir) }
-}
-
-tasks.register("apk-deploy") {
-    group = "distribution"
-    description = "Increment the Android version, build the APK and upload it to VNApps."
-    doLast {
-        val androidDir = androidProjectDir
-        val workspace = androidDir.parentFile
-        check(androidDir.isDirectory && workspace.resolve("build-tools/build.gradle.kts").isFile) {
-            "Run apk-deploy from the workspace root using build-tools/build.gradle.kts."
-        }
-        val keyFile = workspace.resolve("deploy/android.txt")
-        check(keyFile.isFile) { "Missing deploy/android.txt" }
-        val token = keyFile.readText(Charsets.UTF_8).trim()
-        check(token.isNotEmpty()) { "deploy/android.txt is empty" }
-        val androidManifest = androidDir.resolve("manifest.json")
-        fun readManifest(): Map<*, *> = groovy.json.JsonSlurper().parse(androidManifest) as? Map<*, *>
-            ?: error("Invalid Android manifest")
-
-        val original = readManifest()
-        val previousBuild = (original["build"] as? Number)?.toInt() ?: error("Missing Android build code")
-        logger.lifecycle("[1/3] Incrementing Android version")
-        incrementAndroidVersion(androidDir)
-        val current = readManifest()
-        val appId = current["applicationId"] as? String ?: error("Missing Android applicationId")
-        val version = current["version"] as? String ?: error("Missing Android version")
-        val code = (current["build"] as? Number)?.toInt() ?: error("Missing Android build code")
-        check(code == previousBuild + 1 && Regex("[A-Za-z0-9._-]+").matches(appId)) { "Android version increment failed." }
-        logger.lifecycle("[2/3] Building Android release APK")
-        buildAndroidRelease(androidDir)
-        val outputDir = androidDir.resolve("app/build/outputs/apk/apk/release")
-        val metadataFile = outputDir.resolve("output-metadata.json")
-        check(metadataFile.isFile) { "APK output metadata not found." }
-        val metadata = groovy.json.JsonSlurper().parse(metadataFile) as? Map<*, *> ?: error("Invalid APK metadata")
-        check(metadata["applicationId"] == appId && metadata["variantName"] == "apkRelease") { "Unexpected APK metadata." }
-        val elements = metadata["elements"] as? List<*> ?: error("Missing APK output")
-        val element = elements.singleOrNull() as? Map<*, *> ?: error("Expected exactly one APK output")
-        check((element["versionCode"] as? Number)?.toInt() == code && element["versionName"] == version) {
-            "APK version does not match the incremented Android manifest."
-        }
-        val filename = element["outputFile"] as? String ?: error("Missing APK filename")
-        check(filename == File(filename).name && filename.endsWith(".apk", true) &&
-                filename.none { it == '\r' || it == '\n' || it == '"' || it == '\\' || it == '/' }) { "Invalid APK filename" }
-        val apk = outputDir.resolve(filename)
-        check(apk.isFile && apk.length() in 1..(1024L * 1024 * 1024)) { "APK missing or invalid: $filename" }
-        val boundary = "RemoteUnlock-${UUID.randomUUID()}"
-        val body = HttpRequest.BodyPublishers.concat(
-            HttpRequest.BodyPublishers.ofString(
-                "--$boundary\r\nContent-Disposition: form-data; name=\"package\"; filename=\"$filename\"\r\nContent-Type: application/octet-stream\r\n\r\n",
-                StandardCharsets.UTF_8
-            ),
-            HttpRequest.BodyPublishers.ofFile(apk.toPath()),
-            HttpRequest.BodyPublishers.ofString("\r\n--$boundary--\r\n", StandardCharsets.UTF_8)
-        )
-        val endpoint = "https://apps.vnapps.com/update/$appId/details/install?t=" + URLEncoder.encode(token, "UTF-8")
-        val request = HttpRequest.newBuilder(URI.create(endpoint)).timeout(Duration.ofMinutes(10))
-            .header("Content-Type", "multipart/form-data; boundary=$boundary").POST(body).build()
-        logger.lifecycle("[3/3] Uploading {}", filename)
-        val response = try {
-            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build()
-                .send(request, HttpResponse.BodyHandlers.ofString())
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt(); error("APK upload interrupted.")
-        } catch (_: java.io.IOException) {
-            error("APK upload failed; the server result may be unknown.")
-        }
-        check(response.statusCode() == 200) { "APK upload failed: HTTP ${response.statusCode()}." }
-        val result = runCatching { groovy.json.JsonSlurper().parseText(response.body()) as? Map<*, *> }.getOrNull()
-        check(result?.get("ok") == true && result["applicationId"] == appId) { "The server did not confirm APK upload." }
-        logger.lifecycle("APK uploaded: {}", filename)
-    }
-}
-
+val workspaceRoot = listOf(rootDir, rootDir.parentFile)
+    .firstOrNull { it.resolve("windows/RemoteKeys/manifest.json").isFile || it.resolve("windows/manifest.json").isFile }
+    ?: rootDir
+val androidProjectDir = if (workspaceRoot.resolve("Android/manifest.json").isFile) workspaceRoot.resolve("Android") else workspaceRoot
 
 fun incrementAndroidVersion(androidDir: File) {
     val manifestFile = androidDir.resolve("manifest.json")
@@ -185,61 +87,6 @@ fun runAndroidGradle(androidDir: File, vararg args: String) {
 
 fun buildAndroidRelease(androidDir: File) {
     runAndroidGradle(androidDir, ":app:clean", ":app:assembleApkRelease", "--no-daemon")
-}
-
-tasks.register("Release") {
-    doLast { buildAndroidRelease(androidProjectDir) }
-}
-
-tasks.register("Bundle") {
-    doLast {
-        runAndroidGradle(androidProjectDir, ":global:clean", ":global:bundleRelease", "--no-daemon")
-        if (System.getProperty("os.name").startsWith("Windows", true)) {
-            ProcessBuilder("explorer.exe", androidProjectDir.resolve("global/build/outputs/bundle/release").absolutePath).start()
-        }
-    }
-}
-
-tasks.register("build-apk") {
-    group = "distribution"
-    description = "Increment the Android version and build the release APK."
-    doLast {
-        incrementAndroidVersion(androidProjectDir)
-        buildAndroidRelease(androidProjectDir)
-    }
-}
-
-tasks.register("wear-bundle") {
-    group = "distribution"
-    description = "Clean Wear OS, increment the Android version, and create its global bundle."
-    doLast {
-        val androidDir = androidProjectDir
-        check(androidDir.resolve("wear").isDirectory) { "Wear OS module not found: ${androidDir.resolve("wear")}" }
-        runAndroidGradle(androidDir, ":wear:clean", "--no-daemon", "--console=plain")
-        incrementAndroidVersion(androidDir)
-        runAndroidGradle(androidDir, ":wear:bundleGlobal", "--no-daemon", "--console=plain")
-        val output = androidDir.resolve("wear/build/outputs/bundle/globalRelease")
-        check(output.isDirectory) { "Wear OS bundle directory not found: $output" }
-        logger.lifecycle("Wear OS bundle directory: {}", output)
-        if (isWindows) ProcessBuilder("explorer.exe", output.absolutePath).start()
-    }
-}
-
-tasks.register("global-bundle") {
-    group = "distribution"
-    description = "Clean the global module, increment the Android version, and create its release bundle."
-    doLast {
-        val androidDir = androidProjectDir
-        check(androidDir.resolve("global").isDirectory) { "Global module not found: ${androidDir.resolve("global")}" }
-        runAndroidGradle(androidDir, ":global:clean", "--no-daemon", "--console=plain")
-        incrementAndroidVersion(androidDir)
-        runAndroidGradle(androidDir, ":global:bundleRelease", "--no-daemon", "--console=plain")
-        var output = androidDir.resolve("global/build/outputs/bundle/release")
-        if(!output.isDirectory) {
-            output = androidDir.resolve("global/build/outputs/bundle/globalRelease")
-        }
-        if (isWindows) ProcessBuilder("explorer.exe", output.absolutePath).start()
-    }
 }
 
 /*** this is for wp ***/
@@ -316,67 +163,6 @@ fun incrementUwpVersion(projectDir: Path): String {
     } finally { Files.deleteIfExists(temporary) }
     println("UWP package version: $oldVersion -> $newVersion")
     return newVersion
-}
-
-tasks.register("buildUwp") {
-    group = "distribution"
-    description = "Build and ZIP the signed UWP sideload package using Visual Studio 2015."
-    doLast {
-        check(System.getProperty("os.name").startsWith("Windows", true)) { "UWP packaging requires Windows." }
-        val msbuild = findMsbuild2015()
-        val (solution, projectFolder) = findUwpProject(rootDir)
-        val root = rootDir.toPath().toRealPath()
-        val projectDir = projectFolder.toPath().toAbsolutePath().normalize()
-        check(projectDir.startsWith(root) && projectDir.toRealPath() == projectDir) { "Redirected project directory: $projectDir" }
-        val packages = projectDir.resolve("AppPackages")
-        if (Files.exists(packages, NOFOLLOW_LINKS)) {
-            val entries = checkedTree(packages)
-            logger.lifecycle("[1/4] Cleaning {}", packages)
-            entries.asReversed().filter { it != packages }.forEach { Files.delete(it) }
-        } else Files.createDirectory(packages)
-
-        incrementUwpVersion(projectDir)
-
-        val process = ProcessBuilder(
-            msbuild.absolutePath, solution.absolutePath,
-            "/p:Configuration=Release", "/p:VisualStudioVersion=14.0", "/p:Platform=x86",
-            "/p:AppxBundlePlatforms=x86|x64|ARM", "/p:AppxBundle=Always",
-            "/p:UapAppxPackageBuildMode=SideloadOnly", "/p:AppxPackageSigningEnabled=true",
-            "/p:GenerateAppxPackageOnBuild=true"
-        ).directory(rootDir).redirectErrorStream(true)
-        if (process.environment()["NUGET_PACKAGES"].isNullOrBlank() && System.getenv("USERPROFILE") != null) {
-            val defaultPackages = File(System.getenv("USERPROFILE"), ".nuget/packages")
-            if (defaultPackages.isDirectory) process.environment()["NUGET_PACKAGES"] = defaultPackages.absolutePath
-        }
-        logger.lifecycle("[2/4] Creating signed UWP sideload package with {}", msbuild)
-        val build = process.start()
-        build.inputStream.bufferedReader().useLines { lines -> lines.forEach { logger.lifecycle(it) } }
-        check(build.waitFor() == 0) { "UWP package build failed." }
-
-        val folders = packages.toFile().listFiles()?.filter { it.isDirectory && it.name.endsWith("_Test", true) }.orEmpty()
-        check(folders.size == 1) { "Expected one sideload package folder; found ${folders.size}." }
-        val folder = folders.single().toPath().toAbsolutePath().normalize()
-        check(folder.parent == packages) { "Unexpected package folder: $folder" }
-        val entries = checkedTree(folder)
-        check(entries.any { Files.isRegularFile(it, NOFOLLOW_LINKS) && it.fileName.toString().endsWith(".appxbundle", true) }) {
-            "No APPXBUNDLE found in $folder"
-        }
-        val archive = packages.resolve(folder.fileName.toString() + ".zip")
-        logger.lifecycle("[3/4] Creating ZIP: {}", archive)
-        ZipOutputStream(Files.newOutputStream(archive, StandardOpenOption.CREATE_NEW)).use { zip ->
-            for (entry in entries) {
-                val name = folder.parent.relativize(entry).toString().replace('\\', '/')
-                if (Files.isDirectory(entry, NOFOLLOW_LINKS)) {
-                    zip.putNextEntry(ZipEntry("$name/")); zip.closeEntry()
-                } else {
-                    check(Files.isRegularFile(entry, NOFOLLOW_LINKS)) { "Unexpected package entry: $entry" }
-                    zip.putNextEntry(ZipEntry(name)); Files.copy(entry, zip); zip.closeEntry()
-                }
-            }
-        }
-        //logger.lifecycle("Opening {}", packages)
-        //ProcessBuilder("explorer.exe", packages.toString()).start()
-    }
 }
 
 fun prepareUwpUploads(root: File): Pair<VnappsUpload, VnappsUpload> {
@@ -465,18 +251,6 @@ fun uploadVnappsPackage(upload: VnappsUpload, applicationId: String) {
     println("Uploaded ${file.name}")
 }
 
-tasks.register("uwp-deploy") {
-    group = "distribution"
-    description = "Build the UWP sideload package and upload its ZIP and APPXBUNDLE to VNApps."
-    dependsOn("buildUwp")
-    doLast {
-        logger.lifecycle("[4/4] Uploading UWP ZIP and APPXBUNDLE")
-        val (zip, bundle) = prepareUwpUploads(rootDir)
-        val appId = (JsonSlurper().parse(rootDir.resolve("uwp/manifest.json")) as Map<*, *>)["applicationId"] as String
-        uploadVnappsPackage(zip, appId)
-        uploadVnappsPackage(bundle, appId)
-    }
-}
 /*** end of wp ***/
 
 /*** Windows C++ / VC14: all release automation lives in this file. ***/
@@ -796,7 +570,27 @@ fun windowsDeployToken(workspace: File): String {
     return file.readText(Charsets.UTF_8).trim().also { check(it.isNotEmpty()) { "deploy/exe.txt is empty." } }
 }
 
-fun deployWindowsDistribution(workspace: File) {
+data class WindowsDeployPackage(val manifest: WindowsManifest, val setup: File)
+
+fun resolveWindowsDeployPackage(workspace: File): WindowsDeployPackage {
+    val manifest = readWindowsManifest(workspace.resolve("windows/manifest.json"))
+    val setup = regularWindowsFile(workspace.resolve("windows/dist/${manifest.applicationId}-${manifest.version}.exe"))
+    check(setup.length() in 1..(1024L * 1024 * 1024)) { "Invalid Windows Setup size." }
+    assertWindowsVersion(readWindowsBinary(setup), manifest.version)
+    logger.lifecycle("Verified Windows installer: {} (version {}, build {})", setup, manifest.version, manifest.build)
+    return WindowsDeployPackage(manifest, setup)
+}
+
+fun deployWindowsDistribution(workspace: File, artifact: WindowsDeployPackage = resolveWindowsDeployPackage(workspace)) {
+    val token = windowsDeployToken(workspace)
+    val setup = artifact.setup
+    val manifest = artifact.manifest
+    println("Deploying verified Windows bundle: " + setup.name)
+    uploadVnappsPackage(VnappsUpload(setup, token,
+        "https://apps.vnapps.com/update/" + manifest.applicationId + "/details/update"), manifest.applicationId)
+}
+
+fun deployLegacyWindowsDistribution(workspace: File) {
     val token = windowsDeployToken(workspace)
     val setup = verifyWindowsDistribution(workspace)
     val manifest = readWindowsManifest(workspace.resolve("windows/RemoteKeys/manifest.json"))
@@ -805,10 +599,250 @@ fun deployWindowsDistribution(workspace: File) {
         "https://apps.vnapps.com/update/" + manifest.applicationId + "/details/update"), manifest.applicationId)
 }
 
+    .map { windowsDir.resolve(it) }.firstOrNull { it.isFile }
+
+// Task declarations
+tasks.withType<org.gradle.api.tasks.wrapper.Wrapper>().configureEach {
+    enabled = false
+}
+
+tasks.register("project-init") {
+    group = "setup"
+    description = "Remove root Gradle wrapper files and initialize deploy token files."
+    doLast {
+        val workspace = workspaceRoot
+        listOf("gradle", "gradlew.bat", "gradlew").forEach { name ->
+            val path = workspace.resolve(name)
+            if (Files.exists(path.toPath(), NOFOLLOW_LINKS)) {
+                check(project.delete(path)) { "Cannot delete ${path.absolutePath}" }
+            }
+        }
+
+        val deployDir = workspace.resolve("deploy")
+        check(deployDir.isDirectory || deployDir.mkdirs()) { "Cannot create ${deployDir.absolutePath}" }
+        listOf(
+            "exe.txt" to "Chưa có token deploy exe",
+            "android.txt" to "Chưa có token deploy Android",
+            "uwpbundle.txt" to "Chưa có token deploy UWP Update",
+            "uwpzip.txt" to "Chưa có token deploy UWP Update"
+        ).forEach { (name, warning) ->
+            val tokenFile = deployDir.resolve(name)
+            if (!tokenFile.exists() && tokenFile.createNewFile()) {
+                logger.lifecycle("\u001B[31m${warning}\u001B[0m")
+            }
+            check(tokenFile.isFile) { "Not a file: ${tokenFile.absolutePath}" }
+        }
+    }
+}
+
+tasks.register("IncVersion") {
+    doLast { incrementAndroidVersion(androidProjectDir) }
+}
+
+tasks.register("apk-deploy") {
+    group = "distribution"
+    description = "Increment the Android version, build the APK and upload it to VNApps."
+    doLast {
+        val androidDir = androidProjectDir
+        val workspace = androidDir.parentFile
+        check(androidDir.isDirectory && workspace.resolve("build-tools/build.gradle.kts").isFile) {
+            "Run apk-deploy with build-tools/build.gradle.kts from the workspace root."
+        }
+        val keyFile = workspace.resolve("deploy/android.txt")
+        check(keyFile.isFile) { "Missing deploy/android.txt" }
+        val token = keyFile.readText(Charsets.UTF_8).trim()
+        check(token.isNotEmpty()) { "deploy/android.txt is empty" }
+        val androidManifest = androidDir.resolve("manifest.json")
+        fun readManifest(): Map<*, *> = groovy.json.JsonSlurper().parse(androidManifest) as? Map<*, *>
+            ?: error("Invalid Android manifest")
+
+        val original = readManifest()
+        val previousBuild = (original["build"] as? Number)?.toInt() ?: error("Missing Android build code")
+        logger.lifecycle("[1/3] Incrementing Android version")
+        incrementAndroidVersion(androidDir)
+        val current = readManifest()
+        val appId = current["applicationId"] as? String ?: error("Missing Android applicationId")
+        val version = current["version"] as? String ?: error("Missing Android version")
+        val code = (current["build"] as? Number)?.toInt() ?: error("Missing Android build code")
+        check(code == previousBuild + 1 && Regex("[A-Za-z0-9._-]+").matches(appId)) { "Android version increment failed." }
+        logger.lifecycle("[2/3] Building Android release APK")
+        buildAndroidRelease(androidDir)
+        val outputDir = androidDir.resolve("app/build/outputs/apk/apk/release")
+        val metadataFile = outputDir.resolve("output-metadata.json")
+        check(metadataFile.isFile) { "APK output metadata not found." }
+        val metadata = groovy.json.JsonSlurper().parse(metadataFile) as? Map<*, *> ?: error("Invalid APK metadata")
+        check(metadata["applicationId"] == appId && metadata["variantName"] == "apkRelease") { "Unexpected APK metadata." }
+        val elements = metadata["elements"] as? List<*> ?: error("Missing APK output")
+        val element = elements.singleOrNull() as? Map<*, *> ?: error("Expected exactly one APK output")
+        check((element["versionCode"] as? Number)?.toInt() == code && element["versionName"] == version) {
+            "APK version does not match the incremented Android manifest."
+        }
+        val filename = element["outputFile"] as? String ?: error("Missing APK filename")
+        check(filename == File(filename).name && filename.endsWith(".apk", true) &&
+                filename.none { it == '\r' || it == '\n' || it == '"' || it == '\\' || it == '/' }) { "Invalid APK filename" }
+        val apk = outputDir.resolve(filename)
+        check(apk.isFile && apk.length() in 1..(1024L * 1024 * 1024)) { "APK missing or invalid: $filename" }
+        val boundary = "RemoteUnlock-${UUID.randomUUID()}"
+        val body = HttpRequest.BodyPublishers.concat(
+            HttpRequest.BodyPublishers.ofString(
+                "--$boundary\r\nContent-Disposition: form-data; name=\"package\"; filename=\"$filename\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+                StandardCharsets.UTF_8
+            ),
+            HttpRequest.BodyPublishers.ofFile(apk.toPath()),
+            HttpRequest.BodyPublishers.ofString("\r\n--$boundary--\r\n", StandardCharsets.UTF_8)
+        )
+        val endpoint = "https://apps.vnapps.com/update/$appId/details/install?t=" + URLEncoder.encode(token, "UTF-8")
+        val request = HttpRequest.newBuilder(URI.create(endpoint)).timeout(Duration.ofMinutes(10))
+            .header("Content-Type", "multipart/form-data; boundary=$boundary").POST(body).build()
+        logger.lifecycle("[3/3] Uploading {}", filename)
+        val response = try {
+            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build()
+                .send(request, HttpResponse.BodyHandlers.ofString())
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt(); error("APK upload interrupted.")
+        } catch (_: java.io.IOException) {
+            error("APK upload failed; the server result may be unknown.")
+        }
+        check(response.statusCode() == 200) { "APK upload failed: HTTP ${response.statusCode()}." }
+        val result = runCatching { groovy.json.JsonSlurper().parseText(response.body()) as? Map<*, *> }.getOrNull()
+        check(result?.get("ok") == true && result["applicationId"] == appId) { "The server did not confirm APK upload." }
+        logger.lifecycle("APK uploaded: {}", filename)
+    }
+}
+
+tasks.register("Release") {
+    doLast { buildAndroidRelease(androidProjectDir) }
+}
+
+tasks.register("Bundle") {
+    doLast {
+        runAndroidGradle(androidProjectDir, ":global:clean", ":global:bundleRelease", "--no-daemon")
+        if (System.getProperty("os.name").startsWith("Windows", true)) {
+            ProcessBuilder("explorer.exe", androidProjectDir.resolve("global/build/outputs/bundle/release").absolutePath).start()
+        }
+    }
+}
+
+tasks.register("build-apk") {
+    group = "distribution"
+    description = "Increment the Android version and build the release APK."
+    doLast {
+        incrementAndroidVersion(androidProjectDir)
+        buildAndroidRelease(androidProjectDir)
+    }
+}
+
+tasks.register("wear-bundle") {
+    group = "distribution"
+    description = "Clean Wear OS, increment the Android version, and create its global bundle."
+    doLast {
+        val androidDir = androidProjectDir
+        check(androidDir.resolve("wear").isDirectory) { "Wear OS module not found: ${androidDir.resolve("wear")}" }
+        runAndroidGradle(androidDir, ":wear:clean", "--no-daemon", "--console=plain")
+        incrementAndroidVersion(androidDir)
+        runAndroidGradle(androidDir, ":wear:bundleGlobal", "--no-daemon", "--console=plain")
+        val output = androidDir.resolve("wear/build/outputs/bundle/globalRelease")
+        check(output.isDirectory) { "Wear OS bundle directory not found: $output" }
+        logger.lifecycle("Wear OS bundle directory: {}", output)
+        if (isWindows) ProcessBuilder("explorer.exe", output.absolutePath).start()
+    }
+}
+
+tasks.register("global-bundle") {
+    group = "distribution"
+    description = "Clean the global module, increment the Android version, and create its release bundle."
+    doLast {
+        val androidDir = androidProjectDir
+        check(androidDir.resolve("global").isDirectory) { "Global module not found: ${androidDir.resolve("global")}" }
+        runAndroidGradle(androidDir, ":global:clean", "--no-daemon", "--console=plain")
+        incrementAndroidVersion(androidDir)
+        runAndroidGradle(androidDir, ":global:bundleRelease", "--no-daemon", "--console=plain")
+        var output = androidDir.resolve("global/build/outputs/bundle/release")
+        if(!output.isDirectory) {
+            output = androidDir.resolve("global/build/outputs/bundle/globalRelease")
+        }
+        if (isWindows) ProcessBuilder("explorer.exe", output.absolutePath).start()
+    }
+}
+
+tasks.register("buildUwp") {
+    group = "distribution"
+    description = "Build and ZIP the signed UWP sideload package using Visual Studio 2015."
+    doLast {
+        check(System.getProperty("os.name").startsWith("Windows", true)) { "UWP packaging requires Windows." }
+        val msbuild = findMsbuild2015()
+        val (solution, projectFolder) = findUwpProject(workspaceRoot)
+        val root = workspaceRoot.toPath().toRealPath()
+        val projectDir = projectFolder.toPath().toAbsolutePath().normalize()
+        check(projectDir.startsWith(root) && projectDir.toRealPath() == projectDir) { "Redirected project directory: $projectDir" }
+        val packages = projectDir.resolve("AppPackages")
+        if (Files.exists(packages, NOFOLLOW_LINKS)) {
+            val entries = checkedTree(packages)
+            logger.lifecycle("[1/4] Cleaning {}", packages)
+            entries.asReversed().filter { it != packages }.forEach { Files.delete(it) }
+        } else Files.createDirectory(packages)
+
+        incrementUwpVersion(projectDir)
+
+        val process = ProcessBuilder(
+            msbuild.absolutePath, solution.absolutePath,
+            "/p:Configuration=Release", "/p:VisualStudioVersion=14.0", "/p:Platform=x86",
+            "/p:AppxBundlePlatforms=x86|x64|ARM", "/p:AppxBundle=Always",
+            "/p:UapAppxPackageBuildMode=SideloadOnly", "/p:AppxPackageSigningEnabled=true",
+            "/p:GenerateAppxPackageOnBuild=true"
+        ).directory(workspaceRoot).redirectErrorStream(true)
+        if (process.environment()["NUGET_PACKAGES"].isNullOrBlank() && System.getenv("USERPROFILE") != null) {
+            val defaultPackages = File(System.getenv("USERPROFILE"), ".nuget/packages")
+            if (defaultPackages.isDirectory) process.environment()["NUGET_PACKAGES"] = defaultPackages.absolutePath
+        }
+        logger.lifecycle("[2/4] Creating signed UWP sideload package with {}", msbuild)
+        val build = process.start()
+        build.inputStream.bufferedReader().useLines { lines -> lines.forEach { logger.lifecycle(it) } }
+        check(build.waitFor() == 0) { "UWP package build failed." }
+
+        val folders = packages.toFile().listFiles()?.filter { it.isDirectory && it.name.endsWith("_Test", true) }.orEmpty()
+        check(folders.size == 1) { "Expected one sideload package folder; found ${folders.size}." }
+        val folder = folders.single().toPath().toAbsolutePath().normalize()
+        check(folder.parent == packages) { "Unexpected package folder: $folder" }
+        val entries = checkedTree(folder)
+        check(entries.any { Files.isRegularFile(it, NOFOLLOW_LINKS) && it.fileName.toString().endsWith(".appxbundle", true) }) {
+            "No APPXBUNDLE found in $folder"
+        }
+        val archive = packages.resolve(folder.fileName.toString() + ".zip")
+        logger.lifecycle("[3/4] Creating ZIP: {}", archive)
+        ZipOutputStream(Files.newOutputStream(archive, StandardOpenOption.CREATE_NEW)).use { zip ->
+            for (entry in entries) {
+                val name = folder.parent.relativize(entry).toString().replace('\\', '/')
+                if (Files.isDirectory(entry, NOFOLLOW_LINKS)) {
+                    zip.putNextEntry(ZipEntry("$name/")); zip.closeEntry()
+                } else {
+                    check(Files.isRegularFile(entry, NOFOLLOW_LINKS)) { "Unexpected package entry: $entry" }
+                    zip.putNextEntry(ZipEntry(name)); Files.copy(entry, zip); zip.closeEntry()
+                }
+            }
+        }
+        //logger.lifecycle("Opening {}", packages)
+        //ProcessBuilder("explorer.exe", packages.toString()).start()
+    }
+}
+
+tasks.register("uwp-deploy") {
+    group = "distribution"
+    description = "Build the UWP sideload package and upload its ZIP and APPXBUNDLE to VNApps."
+    dependsOn("buildUwp")
+    doLast {
+        logger.lifecycle("[4/4] Uploading UWP ZIP and APPXBUNDLE")
+        val (zip, bundle) = prepareUwpUploads(workspaceRoot)
+        val appId = (JsonSlurper().parse(workspaceRoot.resolve("uwp/manifest.json")) as Map<*, *>)["applicationId"] as String
+        uploadVnappsPackage(zip, appId)
+        uploadVnappsPackage(bundle, appId)
+    }
+}
+
 tasks.register("vc-innit") {
     group = "distribution"
     description = "Generate the C++ and RC version headers from the current Windows manifest without incrementing."
-    doLast { generateWindowsBuildInfo(rootDir) }
+    doLast { generateWindowsBuildInfo(workspaceRoot) }
 }
 
 tasks.register("windows-version") {
@@ -820,28 +854,60 @@ tasks.register("windows-version") {
 tasks.register("windows-setup") {
     group = "distribution"
     description = "Build Release x86/x64 and the common Setup for the current manifest, without incrementing or deploying."
-    doLast { buildWindowsDistribution(rootDir, providers.gradleProperty("innoCompiler").orNull, false) }
+    doLast { buildWindowsDistribution(workspaceRoot, providers.gradleProperty("innoCompiler").orNull, false) }
 }
 
 tasks.register("windows-verify") {
     group = "distribution"
-    description = "Verify existing Windows dist versions and SHA-256 without rebuilding or uploading."
-    doLast { verifyWindowsDistribution(rootDir) }
+    description = "Verify the current windows/dist installer against windows/manifest.json without rebuilding or uploading."
+    doLast {
+        if (workspaceRoot.resolve("windows/manifest.json").isFile) resolveWindowsDeployPackage(workspaceRoot)
+        else verifyWindowsDistribution(workspaceRoot)
+    }
 }
 
 var windowsUploadedInThisRun = false
+
+val windowsDir = workspaceRoot.resolve("windows")
+
+val windowsProjectBuild = listOf("build.gradle.kts", "gradle.build.kts")
+
+val windowsProjectBuildTask = tasks.register<GradleBuild>("windowsProjectBuild") {
+    onlyIf { windowsProjectBuild != null }
+    doFirst {
+        val projectBuild = windowsProjectBuild ?: error("Windows project build not found.")
+        regularWindowsFile(projectBuild)
+        dir = windowsDir
+        if (projectBuild.name != "build.gradle.kts") buildFile = projectBuild
+        tasks = listOf("build")
+    }
+}
+
 val windowsTask = tasks.register("windows") {
     group = "distribution"
-    description = "Clean dist, increment Windows manifest, build VC14 x86/x64, create and verify Setup, then deploy using deploy/exe.txt."
+    description = "Build the Windows project, verify its installer, then deploy using deploy/exe.txt."
+    dependsOn(windowsProjectBuildTask)
     doLast {
         val buildOnly = providers.gradleProperty("windowsBuildOnly").orNull?.let {
             check(it == "true" || it == "false") { "windowsBuildOnly must be true or false." }
             it.toBoolean()
         } ?: false
-        if (!buildOnly) windowsDeployToken(rootDir)
-        buildWindowsDistribution(rootDir, providers.gradleProperty("innoCompiler").orNull, true)
-        if (buildOnly) logger.lifecycle("Build-only verification requested; Windows deployment skipped.")
-        else { deployWindowsDistribution(rootDir); windowsUploadedInThisRun = true }
+        if (windowsProjectBuild == null) {
+            if (!buildOnly) windowsDeployToken(workspaceRoot)
+            buildWindowsDistribution(workspaceRoot, providers.gradleProperty("innoCompiler").orNull, true)
+            if (buildOnly) logger.lifecycle("Build-only verification requested; Windows deployment skipped.")
+            else {
+                deployLegacyWindowsDistribution(workspaceRoot)
+                windowsUploadedInThisRun = true
+            }
+        } else {
+            val artifact = resolveWindowsDeployPackage(workspaceRoot)
+            if (buildOnly) logger.lifecycle("Build-only verification requested; Windows deployment skipped.")
+            else {
+                deployWindowsDistribution(workspaceRoot, artifact)
+                windowsUploadedInThisRun = true
+            }
+        }
     }
 }
 
@@ -851,7 +917,7 @@ tasks.register("deploy") {
     mustRunAfter(windowsTask)
     doLast {
         if (windowsUploadedInThisRun) logger.lifecycle("Windows bundle was already deployed by the windows task.")
-        else deployWindowsDistribution(rootDir)
+        else if (windowsProjectBuild == null) deployLegacyWindowsDistribution(workspaceRoot)
+        else deployWindowsDistribution(workspaceRoot)
     }
 }
-
