@@ -16,8 +16,6 @@ import java.util.zip.ZipEntry
 import java.io.BufferedOutputStream
 import java.io.FileOutputStream
 import java.io.FileInputStream
-import java.io.RandomAccessFile
-import java.security.MessageDigest
 import java.time.Instant
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.FileVisitResult
@@ -50,17 +48,16 @@ var localVersion = "$buildMajor.${buildNumber}"
 val isWindows = Os.isFamily(Os.FAMILY_WINDOWS)
 val BuildMess = ""
 
-val workspaceRoot = listOf(rootDir, rootDir.parentFile)
-    .firstOrNull {
-        it.resolve("windows/RemoteKeys/manifest.json").isFile ||
-            it.resolve("windows/manifest.json").isFile ||
-            it.resolve("flutter/windows/manifest.json").isFile ||
-            it.resolve("uwp/manifest.json").isFile
-    }
-    ?: rootDir
-val androidProjectDir = if (workspaceRoot.resolve("android/manifest.json").isFile) workspaceRoot.resolve("android") else workspaceRoot
+val workspaceRoot = rootDir.parentFile ?: rootDir
+val androidProjectDir = workspaceRoot.resolve("android")
+
+fun requireAndroidProjectDir(androidDir: File = androidProjectDir): File {
+    check(androidDir.isDirectory) { "Android project directory does not exist: $androidDir" }
+    return androidDir
+}
 
 fun incrementAndroidVersion(androidDir: File) {
+    requireAndroidProjectDir(androidDir)
     val manifestFile = androidDir.resolve("manifest.json")
     val manifest = groovy.json.JsonSlurper().parse(manifestFile) as? Map<*, *> ?: error("Invalid Android manifest")
     val oldBuild = (manifest["build"] as? Number)?.toInt() ?: error("Missing Android build code")
@@ -77,6 +74,7 @@ fun incrementAndroidVersion(androidDir: File) {
 }
 
 fun runAndroidGradle(androidDir: File, vararg args: String) {
+    requireAndroidProjectDir(androidDir)
     val windows = System.getProperty("os.name").startsWith("Windows", true)
     val wrapper = androidDir.resolve(if (windows) "gradlew.bat" else "gradlew")
     val gradle = if (wrapper.isFile) {
@@ -289,78 +287,9 @@ fun uploadVnappsPackage(upload: VnappsUpload, applicationId: String) {
 
 /*** end of wp ***/
 
-/*** Windows C++ / VC14: all release automation lives in this file. ***/
-data class WindowsManifest(
-    val file: File, val data: MutableMap<String, Any?>,
-    val applicationId: String, val version: String, val build: Long
-)
-data class WindowsBinary(val machine: Int, val fileVersion: String, val productVersion: String)
-
-fun windowsVersionParts(value: String): List<Int> {
-    val version = value.trim()
-    check(Regex("\\d+\\.\\d+\\.\\d+(\\.\\d+)?").matches(version)) { "Invalid Windows version: " + version }
-    val parts = version.split('.').map { it.toIntOrNull() ?: error("Windows version component overflow.") }
-    check(parts.all { it in 0..65535 }) { "Windows version exceeds the PE resource limit." }
-    return parts + List(4 - parts.size) { 0 }
-}
-
-fun regularWindowsFile(file: File): File {
-    val path = file.toPath().toAbsolutePath().normalize()
-    check(Files.isRegularFile(path, NOFOLLOW_LINKS) && !Files.isSymbolicLink(path) && path.toRealPath() == path) {
-        "Missing or redirected file: " + file
-    }
-    return file
-}
-
-fun readWindowsManifest(file: File): WindowsManifest {
-    regularWindowsFile(file)
-    val parsed = JsonSlurper().parse(file) as? Map<*, *> ?: error("Invalid Windows manifest.")
-    val data = linkedMapOf<String, Any?>()
-    parsed.forEach { (key, value) -> data[key as? String ?: error("Invalid manifest key.")] = value }
-    val appId = data["applicationId"] as? String ?: error("Missing Windows applicationId.")
-    val version = data["version"] as? String ?: error("Missing Windows version.")
-    check(Regex("[A-Za-z0-9][A-Za-z0-9._-]+").matches(appId)) { "Invalid Windows applicationId." }
-    check(version == version.trim()) { "Whitespace in Windows manifest version." }
-    windowsVersionParts(version)
-    val build = data["build"]?.toString()?.toLongOrNull() ?: error("Invalid Windows build.")
-    check(build in 0..0xffffffffL) { "Windows build is outside uint32 range." }
-    return WindowsManifest(file, data, appId, version, build)
-}
-
-fun writeWindowsText(file: File, text: String) {
-    val target = file.toPath().toAbsolutePath().normalize()
-    val parent = target.parent
-    check(parent.toRealPath() == parent && !Files.isSymbolicLink(target)) { "Redirected generated-file path." }
-    if (Files.isRegularFile(target, NOFOLLOW_LINKS) &&
-        file.readText(Charsets.UTF_8).replace("\r\n", "\n") == text.replace("\r\n", "\n")) return
-    val temporary = Files.createTempFile(parent, ".windows-build-", ".tmp")
-    try {
-        Files.write(temporary, text.toByteArray(StandardCharsets.UTF_8))
-        try { Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING) }
-        catch (_: AtomicMoveNotSupportedException) { Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING) }
-    } finally { Files.deleteIfExists(temporary) }
-}
-
-fun generateWindowsBuildInfo(workspace: File): WindowsManifest {
-    val source = workspace.resolve("windows/RemoteKeys")
-    val manifest = readWindowsManifest(source.resolve("manifest.json"))
-    val comment = "// Generated from manifest.json by Gradle vc-innit."
-    writeWindowsText(source.resolve("BuildInfo.h"), listOf(
-        "#pragma once", comment, "namespace BuildInfo {",
-        "static const wchar_t* const ApplicationId = L\"" + manifest.applicationId + "\";",
-        "static const wchar_t* const Version = L\"" + manifest.version + "\";",
-        "static const unsigned long Build = " + manifest.build + ";", "}", ""
-    ).joinToString("\n"))
-    writeWindowsText(source.resolve("BuildInfo.rc.h"), listOf(
-        comment,
-        "#define APP_FILE_VERSION " + windowsVersionParts(manifest.version).joinToString(","),
-        "#define APP_VERSION_TEXT \"" + manifest.version + "\\0\"", ""
-    ).joinToString("\n"))
-    return manifest
-}
-
+/** Windows build is delegated to windows/build.gradle.kts; this code only cleans and deploys its output. */
 fun cleanWindowsDist(workspace: File): File {
-    val root = workspaceRoot.toPath().toRealPath()
+    val root = workspace.toPath().toRealPath()
     val dist = root.resolve("dist").toAbsolutePath().normalize()
     check(dist.parent == root && dist.fileName.toString() == "dist") { "Invalid dist location." }
     if (Files.exists(dist, NOFOLLOW_LINKS)) {
@@ -387,252 +316,37 @@ fun cleanWindowsDist(workspace: File): File {
     return dist.toFile()
 }
 
-fun incrementWindowsManifest(workspace: File): WindowsManifest {
-    val manifest = readWindowsManifest(workspace.resolve("windows/RemoteKeys/manifest.json"))
-    val parts = manifest.version.split('.').map { it.toInt() }.toMutableList()
-    check(parts.last() < 65535 && manifest.build < 0xffffffffL) { "Windows version/build cannot be incremented." }
-    parts[parts.lastIndex]++
-    manifest.data["version"] = parts.joinToString(".")
-    manifest.data["build"] = manifest.build + 1
-    val now = Instant.now().toString()
-    manifest.data["time"] = now
-    if (manifest.data.containsKey("updatedAt")) manifest.data["updatedAt"] = now
-    writeWindowsText(manifest.file, groovy.json.JsonBuilder(manifest.data).toPrettyString() + "\n")
-    println("Windows version: " + manifest.version + " -> " + manifest.data["version"])
-    return readWindowsManifest(manifest.file)
-}
-
-fun findWindowsInnoCompiler(override: String?): File {
-    val candidates = mutableListOf<File>()
-    if (override != null) {
-        check(override.isNotBlank()) { "innoCompiler must be a file path." }
-        return regularWindowsFile(File(override).absoluteFile)
-    }
-    for (key in listOf("ProgramFiles(x86)", "ProgramFiles")) {
-        System.getenv(key)?.let { candidates.add(File(it, "Inno Setup 6/ISCC.exe")) }
-    }
-    System.getenv("PATH")?.split(File.pathSeparator)?.filter { it.isNotBlank() }?.forEach {
-        candidates.add(File(it.trim('"'), "ISCC.exe"))
-    }
-    return candidates.firstOrNull { it.isFile } ?: error("Install Inno Setup 6.3+ or set -PinnoCompiler=<ISCC.exe>.")
-}
-
-fun runWindowsTool(workspace: File, command: List<String>, description: String) {
-    val process = ProcessBuilder(command).directory(workspace).redirectErrorStream(true).start()
-    process.inputStream.bufferedReader().useLines { lines -> lines.forEach { println(it) } }
-    check(process.waitFor() == 0) { description + " failed. Deployment was not started." }
-}
-
-// Read the PE version resource directly: no PowerShell, DLL loading or EXE execution.
-fun readWindowsBinary(file: File): WindowsBinary {
-    regularWindowsFile(file)
-    RandomAccessFile(file, "r").use { input ->
-        fun bounds(offset: Long, size: Long) {
-            check(offset >= 0 && size >= 0 && offset <= input.length() - size) { "Invalid PE bounds: " + file.name }
-        }
-        fun u16(offset: Long): Int {
-            bounds(offset, 2); input.seek(offset)
-            return input.readUnsignedByte() or (input.readUnsignedByte() shl 8)
-        }
-        fun u32(offset: Long): Long = u16(offset).toLong() or (u16(offset + 2).toLong() shl 16)
-        check(u16(0) == 0x5a4d) { "Missing MZ signature: " + file.name }
-        val pe = u32(0x3c)
-        check(u32(pe) == 0x4550L) { "Missing PE signature: " + file.name }
-        val machine = u16(pe + 4)
-        val sectionCount = u16(pe + 6)
-        val optionalSize = u16(pe + 20)
-        check(sectionCount in 1..96) { "Invalid PE section count." }
-        val optional = pe + 24
-        val directories = when (u16(optional)) {
-            0x10b -> optional + 96
-            0x20b -> optional + 112
-            else -> error("Unsupported PE optional header.")
-        }
-        check(directories + 24 <= optional + optionalSize) { "Missing PE resource directory." }
-        val resourceRva = u32(directories + 16)
-        val resourceSize = u32(directories + 20)
-        check(resourceRva > 0 && resourceSize >= 16) { "EXE has no resources: " + file.name }
-        data class Section(val virtualAddress: Long, val rawSize: Long, val rawPointer: Long)
-        val sections = (0 until sectionCount).map { index ->
-            val offset = optional + optionalSize + index * 40L
-            bounds(offset, 40)
-            Section(u32(offset + 12), u32(offset + 16), u32(offset + 20))
-        }
-        fun rvaOffset(rva: Long): Long {
-            val section = sections.firstOrNull { rva >= it.virtualAddress && rva - it.virtualAddress < it.rawSize }
-                ?: error("Resource RVA is outside PE sections.")
-            val offset = section.rawPointer + rva - section.virtualAddress
-            bounds(offset, 1); return offset
-        }
-        val resourceBase = rvaOffset(resourceRva)
-        fun directory(relative: Long): List<Pair<Long, Long>> {
-            check(relative >= 0 && relative <= resourceSize - 16) { "Invalid resource directory offset." }
-            val offset = resourceBase + relative
-            val count = u16(offset + 12) + u16(offset + 14)
-            check(count in 1..512 && relative + 16 + count * 8L <= resourceSize) { "Invalid resource directory size." }
-            return (0 until count).map { index ->
-                val item = offset + 16 + index * 8L
-                u32(item) to u32(item + 4)
-            }
-        }
-        fun resourceData(entry: Long, depth: Int): Pair<Long, Long> {
-            check(depth <= 4) { "Resource tree is too deep." }
-            val relative = entry and 0x7fffffffL
-            if ((entry and 0x80000000L) != 0L) return resourceData(directory(relative).first().second, depth + 1)
-            check(relative <= resourceSize - 16) { "Invalid resource data offset." }
-            val offset = resourceBase + relative
-            val data = rvaOffset(u32(offset))
-            val size = u32(offset + 4)
-            check(size in 6..1048576L) { "Invalid version resource length." }
-            bounds(data, size); return data to size
-        }
-        val type = directory(0).firstOrNull { it.first == 16L } ?: error("EXE has no version resource: " + file.name)
-        val (data, size) = resourceData(type.second, 0)
-        val rootLength = u16(data).toLong()
-        check(rootLength in 6..size && u16(data + 2) >= 52) { "Invalid VS_VERSIONINFO." }
-        var cursor = data + 6
-        val key = StringBuilder()
-        while (true) {
-            check(cursor + 2 <= data + rootLength && key.length <= 64) { "Invalid version resource key." }
-            val character = u16(cursor); cursor += 2
-            if (character == 0) break
-            key.append(character.toChar())
-        }
-        check(key.toString() == "VS_VERSION_INFO") { "Unexpected version resource key." }
-        val value = (cursor + 3) and -4L
-        check(value + 52 <= data + rootLength && u32(value) == 0xfeef04bdL) { "Invalid fixed version info." }
-        fun version(ms: Long, ls: Long): String = listOf(
-            (ms ushr 16).toInt(), (ms and 0xffffL).toInt(), (ls ushr 16).toInt(), (ls and 0xffffL).toInt()
-        ).joinToString(".")
-        return WindowsBinary(machine, version(u32(value + 8), u32(value + 12)), version(u32(value + 16), u32(value + 20)))
-    }
-}
-
-fun assertWindowsVersion(binary: WindowsBinary, expected: String) {
-    val version = windowsVersionParts(expected)
-    check(windowsVersionParts(binary.fileVersion) == version && windowsVersionParts(binary.productVersion) == version) {
-        "Binary/Setup version differs from manifest: " + expected
-    }
-}
-
-fun windowsSha256(file: File): String {
-    regularWindowsFile(file)
-    val digest = MessageDigest.getInstance("SHA-256")
-    file.inputStream().buffered().use { input ->
-        val buffer = ByteArray(65536)
-        while (true) {
-            val count = input.read(buffer)
-            if (count < 0) break
-            digest.update(buffer, 0, count)
-        }
-    }
-    return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
-}
-
-fun verifyWindowsDistribution(workspace: File): File {
-    val root = workspaceRoot.toPath().toRealPath()
-    val dist = root.resolve("dist")
-    check(Files.isDirectory(dist, NOFOLLOW_LINKS) && dist.toRealPath() == dist) { "Missing or redirected dist." }
-    val source = readWindowsManifest(workspace.resolve("windows/RemoteKeys/manifest.json"))
-    val staged = readWindowsManifest(dist.resolve("manifest.json").toFile())
-    regularWindowsFile(dist.resolve("release.json").toFile())
-    val release = JsonSlurper().parse(dist.resolve("release.json").toFile()) as? Map<*, *> ?: error("Invalid Windows release receipt.")
-    check(staged.applicationId == source.applicationId && staged.version == source.version && staged.build == source.build &&
-        release["applicationId"] == source.applicationId && release["version"] == source.version &&
-        release["build"]?.toString()?.toLongOrNull() == source.build) { "dist identity differs from the Windows manifest." }
-    val filename = source.applicationId + "-" + source.version + ".exe"
-    check(release["package"] == filename) { "Unexpected Windows package filename." }
-    val setup = regularWindowsFile(dist.resolve(filename).toFile())
-    check(setup.length() in 1..(1024L * 1024 * 1024)) { "Invalid Windows Setup size." }
-    assertWindowsVersion(readWindowsBinary(setup), source.version)
-    for (field in listOf("x86Version", "x64Version", "setupVersion")) {
-        check(windowsVersionParts(release[field] as? String ?: error("Missing release version: " + field)) == windowsVersionParts(source.version)) {
-            "Release binary/Setup version mismatch."
-        }
-    }
-    check(windowsSha256(setup).equals(release["sha256"] as? String, true)) { "Setup SHA-256 differs from the verified build." }
-    println("Verified manifest, x86, x64 and Setup version " + source.version + ": " + filename)
-    return setup
-}
-
-fun buildWindowsDistribution(workspace: File, compilerOverride: String?, increment: Boolean) {
-    check(System.getProperty("os.name").startsWith("Windows", true)) { "Windows packaging requires Windows." }
-    val source = workspace.resolve("windows/RemoteKeys")
-    val original = readWindowsManifest(source.resolve("manifest.json"))
-    if (increment) check(original.version.split('.').last().toInt() < 65535 && original.build < 0xffffffffL) { "Windows version cannot be incremented." }
-    val msbuild = findMsbuild2015()
-    val compiler = findWindowsInnoCompiler(compilerOverride)
-    regularWindowsFile(source.resolve("RemoteKeys.vcxproj"))
-    val installer = regularWindowsFile(source.resolve("installer/RemoteKeys.iss"))
-    regularWindowsFile(source.resolve("installer/Vietnamese.isl"))
-
-    println("[1/5] Cleaning " + workspace.resolve("dist"))
-    val dist = cleanWindowsDist(workspace)
-    val manifest = if (increment) incrementWindowsManifest(workspace) else original
-    println("[2/5] Generating C++ version " + manifest.version)
-    generateWindowsBuildInfo(workspace)
-    println("[3/5] Building Release Win32 and x64 with VC14")
-    for (platform in listOf("Win32", "x64")) {
-        // The pre-build event uses vc-innit for direct Visual Studio builds.
-        // Skip that nested Gradle invocation when this task already generated the headers.
-        runWindowsTool(workspace, listOf(msbuild.absolutePath, source.resolve("RemoteKeys.vcxproj").absolutePath,
-            "/p:Configuration=Release", "/p:Platform=" + platform, "/p:RemoteKeysVersionGenerated=true", "/v:minimal", "/nologo"), "VC14 " + platform)
-    }
-    val x86 = readWindowsBinary(source.resolve("Release/RemoteKeys.exe"))
-    val x64 = readWindowsBinary(source.resolve("x64/Release/RemoteKeys.exe"))
-    check(x86.machine == 0x14c && x64.machine == 0x8664) { "Wrong x86/x64 payload architecture." }
-    assertWindowsVersion(x86, manifest.version); assertWindowsVersion(x64, manifest.version)
-    val filename = manifest.applicationId + "-" + manifest.version + ".exe"
-    println("[4/5] Creating common Inno Setup bundle " + filename)
-    runWindowsTool(workspace, listOf(compiler.absolutePath, "/DAppVersion=" + manifest.version, "/O" + dist.absolutePath,
-        "/F" + manifest.applicationId + "-" + manifest.version, installer.absolutePath), "Inno Setup")
-    val setup = regularWindowsFile(dist.resolve(filename))
-    val setupBinary = readWindowsBinary(setup)
-    assertWindowsVersion(setupBinary, manifest.version)
-    writeWindowsText(dist.resolve("manifest.json"), manifest.file.readText(Charsets.UTF_8))
-    val receipt = linkedMapOf<String, Any>(
-        "applicationId" to manifest.applicationId, "version" to manifest.version, "build" to manifest.build,
-        "package" to filename, "sha256" to windowsSha256(setup),
-        "x86Version" to x86.productVersion, "x64Version" to x64.productVersion, "setupVersion" to setupBinary.productVersion
-    )
-    writeWindowsText(dist.resolve("release.json"), groovy.json.JsonBuilder(receipt).toPrettyString() + "\n")
-    println("[5/5] Verifying distribution")
-    verifyWindowsDistribution(workspace)
-}
-
 fun windowsDeployToken(workspace: File): String {
     val file = workspace.resolve("deploy/exe.txt")
     check(file.isFile) { "Missing deploy/exe.txt." }
     return file.readText(Charsets.UTF_8).trim().also { check(it.isNotEmpty()) { "deploy/exe.txt is empty." } }
 }
 
-data class WindowsDeployPackage(val manifest: WindowsManifest, val setup: File)
-
-fun resolveWindowsDeployPackage(workspace: File): WindowsDeployPackage {
-    val manifest = readWindowsManifest(workspace.resolve("windows/manifest.json"))
-    val setup = regularWindowsFile(workspace.resolve("windows/dist/${manifest.applicationId}-${manifest.version}.exe"))
-    check(setup.length() in 1..(1024L * 1024 * 1024)) { "Invalid Windows Setup size." }
-    assertWindowsVersion(readWindowsBinary(setup), manifest.version)
-    logger.lifecycle("Verified Windows installer: {} (version {}, build {})", setup, manifest.version, manifest.build)
-    return WindowsDeployPackage(manifest, setup)
+fun resolveWindowsInstaller(workspace: File): File {
+    val dist = workspace.resolve("dist")
+    check(Files.isDirectory(dist.toPath(), NOFOLLOW_LINKS) && !Files.isSymbolicLink(dist.toPath())) {
+        "Missing or redirected dist directory: $dist"
+    }
+    val installers = dist.listFiles()?.filter {
+        Files.isRegularFile(it.toPath(), NOFOLLOW_LINKS) && !Files.isSymbolicLink(it.toPath()) &&
+            it.extension.equals("exe", ignoreCase = true)
+    }.orEmpty()
+    check(installers.size == 1) { "Expected exactly one Windows installer in dist after the build; found ${installers.size}." }
+    return installers.single()
 }
 
-fun deployWindowsDistribution(workspace: File, artifact: WindowsDeployPackage = resolveWindowsDeployPackage(workspace)) {
-    val token = windowsDeployToken(workspace)
-    val setup = artifact.setup
-    val manifest = artifact.manifest
-    println("Deploying verified Windows bundle: " + setup.name)
-    uploadVnappsPackage(VnappsUpload(setup, token,
-        "https://apps.vnapps.com/update/" + manifest.applicationId + "/details/update"), manifest.applicationId)
-}
+fun windowsApplicationId(installer: File): String = Regex(
+    "^([A-Za-z0-9][A-Za-z0-9._-]+)-[0-9]+\\.[0-9]+\\.[0-9]+(?:\\.[0-9]+)?\\.exe$",
+    RegexOption.IGNORE_CASE
+).matchEntire(installer.name)?.groupValues?.get(1)
+    ?: error("Unexpected Windows installer filename: ${installer.name}")
 
-fun deployLegacyWindowsDistribution(workspace: File) {
+fun deployWindowsDistribution(workspace: File, installer: File = resolveWindowsInstaller(workspace)) {
     val token = windowsDeployToken(workspace)
-    val setup = verifyWindowsDistribution(workspace)
-    val manifest = readWindowsManifest(workspace.resolve("windows/RemoteKeys/manifest.json"))
-    println("Deploying verified Windows bundle: " + setup.name)
-    uploadVnappsPackage(VnappsUpload(setup, token,
-        "https://apps.vnapps.com/update/" + manifest.applicationId + "/details/update"), manifest.applicationId)
+    val applicationId = windowsApplicationId(installer)
+    println("Deploying Windows installer: ${installer.name}")
+    uploadVnappsPackage(VnappsUpload(installer, token,
+        "https://apps.vnapps.com/update/$applicationId/details/update"), applicationId)
 }
 
 // Task declarations
@@ -944,12 +658,6 @@ tasks.register("uwp") {
     dependsOn("uwp-deploy")
 }
 
-tasks.register("vc-innit") {
-    group = "distribution"
-    description = "Generate the C++ and RC version headers from the current Windows manifest without incrementing."
-    doLast { generateWindowsBuildInfo(workspaceRoot) }
-}
-
 tasks.register("flutter-windows") {
     group = "distribution"
     description = "Build and upload the Flutter Windows installer to VNApps."
@@ -1202,80 +910,62 @@ tasks.register("flutter-windows") {
 }
 
 
-tasks.register("windows-version") {
-    group = "distribution"
-    description = "Compatibility alias for vc-innit."
-    dependsOn("vc-innit")
-}
-
-tasks.register("windows-setup") {
-    group = "distribution"
-    description = "Build Release x86/x64 and the common Setup for the current manifest, without incrementing or deploying."
-    doLast { buildWindowsDistribution(workspaceRoot, providers.gradleProperty("innoCompiler").orNull, false) }
-}
-
-tasks.register("windows-verify") {
-    group = "distribution"
-    description = "Verify the current windows/dist installer against windows/manifest.json without rebuilding or uploading."
-    doLast {
-        if (workspaceRoot.resolve("windows/manifest.json").isFile) resolveWindowsDeployPackage(workspaceRoot)
-        else verifyWindowsDistribution(workspaceRoot)
-    }
-}
-
 var windowsUploadedInThisRun = false
 
 val windowsDir = workspaceRoot.resolve("windows")
 
-val windowsProjectBuild = listOf("build.gradle.kts", "gradle.build.kts")
-    .map { windowsDir.resolve(it) }.firstOrNull { it.isFile }
+val windowsProjectBuild = windowsDir.resolve("build.gradle.kts").takeIf { it.isFile }
+val windowsBuildOnly = providers.gradleProperty("windowsBuildOnly").orNull?.let {
+    check(it == "true" || it == "false") { "windowsBuildOnly must be true or false." }
+    it.toBoolean()
+} ?: false
+
+val windowsBuildPreflightTask = tasks.register("verifyWindowsBuildProject") {
+    group = "distribution"
+    description = "Check that the Windows project build script exists before cleaning dist."
+    doLast {
+        val projectBuild = windowsProjectBuild ?: error("Windows project does not exist: windows/build.gradle.kts was not found.")
+        check(projectBuild.isFile && !Files.isSymbolicLink(projectBuild.toPath())) { "Invalid Windows project build file: $projectBuild" }
+        if (!windowsBuildOnly) windowsDeployToken(workspaceRoot)
+    }
+}
+
+val windowsDistCleanTask = tasks.register("cleanWindowsDist") {
+    group = "distribution"
+    description = "Remove the existing root dist contents before the Windows project build."
+    dependsOn(windowsBuildPreflightTask)
+    doLast { cleanWindowsDist(workspaceRoot) }
+}
 
 val windowsProjectBuildTask = tasks.register<GradleBuild>("windowsProjectBuild") {
-    onlyIf { windowsProjectBuild != null }
+    dependsOn(windowsDistCleanTask)
     doFirst {
-        val projectBuild = windowsProjectBuild ?: error("Windows project build not found.")
-        regularWindowsFile(projectBuild)
+        check(windowsProjectBuild != null) { "Windows project does not exist: windows/build.gradle.kts was not found." }
         dir = windowsDir
-        if (projectBuild.name != "build.gradle.kts") buildFile = projectBuild
         tasks = listOf("build")
     }
 }
 
 val windowsTask = tasks.register("windows") {
     group = "distribution"
-    description = "Build the Windows project, verify its installer, then deploy using deploy/exe.txt."
+    description = "Clean dist, build the Windows project, and deploy the installer produced by that build."
     dependsOn(windowsProjectBuildTask)
     doLast {
-        val buildOnly = providers.gradleProperty("windowsBuildOnly").orNull?.let {
-            check(it == "true" || it == "false") { "windowsBuildOnly must be true or false." }
-            it.toBoolean()
-        } ?: false
-        if (windowsProjectBuild == null) {
-            if (!buildOnly) windowsDeployToken(workspaceRoot)
-            buildWindowsDistribution(workspaceRoot, providers.gradleProperty("innoCompiler").orNull, true)
-            if (buildOnly) logger.lifecycle("Build-only verification requested; Windows deployment skipped.")
-            else {
-                deployLegacyWindowsDistribution(workspaceRoot)
-                windowsUploadedInThisRun = true
-            }
-        } else {
-            val artifact = resolveWindowsDeployPackage(workspaceRoot)
-            if (buildOnly) logger.lifecycle("Build-only verification requested; Windows deployment skipped.")
-            else {
-                deployWindowsDistribution(workspaceRoot, artifact)
-                windowsUploadedInThisRun = true
-            }
+        val installer = resolveWindowsInstaller(workspaceRoot)
+        if (windowsBuildOnly) logger.lifecycle("Build-only requested; Windows deployment skipped.")
+        else {
+            deployWindowsDistribution(workspaceRoot, installer)
+            windowsUploadedInThisRun = true
         }
     }
 }
 
 tasks.register("deploy") {
     group = "distribution"
-    description = "Retry upload of existing verified Windows dist without incrementing or rebuilding."
+    description = "Retry upload of the existing Windows installer in dist without rebuilding."
     mustRunAfter(windowsTask)
     doLast {
         if (windowsUploadedInThisRun) logger.lifecycle("Windows bundle was already deployed by the windows task.")
-        else if (windowsProjectBuild == null) deployLegacyWindowsDistribution(workspaceRoot)
         else deployWindowsDistribution(workspaceRoot)
     }
 }
