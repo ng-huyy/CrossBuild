@@ -52,8 +52,7 @@ val BuildMess = ""
 
 val workspaceRoot = listOf(rootDir, rootDir.parentFile)
     .firstOrNull {
-        it.resolve("windows/RemoteKeys/manifest.json").isFile ||
-            it.resolve("windows/manifest.json").isFile ||
+        it.resolve("windows/manifest.json").isFile ||
             it.resolve("flutter/windows/manifest.json").isFile ||
             it.resolve("uwp/manifest.json").isFile
     }
@@ -342,7 +341,7 @@ fun writeWindowsText(file: File, text: String) {
 }
 
 fun generateWindowsBuildInfo(workspace: File): WindowsManifest {
-    val source = workspace.resolve("windows/RemoteKeys")
+    val source = workspace.resolve("windows")
     val manifest = readWindowsManifest(source.resolve("manifest.json"))
     val comment = "// Generated from manifest.json by Gradle vc-innit."
     writeWindowsText(source.resolve("BuildInfo.h"), listOf(
@@ -388,7 +387,7 @@ fun cleanWindowsDist(workspace: File): File {
 }
 
 fun incrementWindowsManifest(workspace: File): WindowsManifest {
-    val manifest = readWindowsManifest(workspace.resolve("windows/RemoteKeys/manifest.json"))
+    val manifest = readWindowsManifest(workspace.resolve("windows/manifest.json"))
     val parts = manifest.version.split('.').map { it.toInt() }.toMutableList()
     check(parts.last() < 65535 && manifest.build < 0xffffffffL) { "Windows version/build cannot be incremented." }
     parts[parts.lastIndex]++
@@ -533,7 +532,7 @@ fun verifyWindowsDistribution(workspace: File): File {
     val root = workspaceRoot.toPath().toRealPath()
     val dist = root.resolve("dist")
     check(Files.isDirectory(dist, NOFOLLOW_LINKS) && dist.toRealPath() == dist) { "Missing or redirected dist." }
-    val source = readWindowsManifest(workspace.resolve("windows/RemoteKeys/manifest.json"))
+    val source = readWindowsManifest(workspace.resolve("windows/manifest.json"))
     val staged = readWindowsManifest(dist.resolve("manifest.json").toFile())
     regularWindowsFile(dist.resolve("release.json").toFile())
     val release = JsonSlurper().parse(dist.resolve("release.json").toFile()) as? Map<*, *> ?: error("Invalid Windows release receipt.")
@@ -557,7 +556,7 @@ fun verifyWindowsDistribution(workspace: File): File {
 
 fun buildWindowsDistribution(workspace: File, compilerOverride: String?, increment: Boolean) {
     check(System.getProperty("os.name").startsWith("Windows", true)) { "Windows packaging requires Windows." }
-    val source = workspace.resolve("windows/RemoteKeys")
+    val source = workspace.resolve("windows")
     val original = readWindowsManifest(source.resolve("manifest.json"))
     if (increment) check(original.version.split('.').last().toInt() < 65535 && original.build < 0xffffffffL) { "Windows version cannot be incremented." }
     val msbuild = findMsbuild2015()
@@ -610,9 +609,7 @@ data class WindowsDeployPackage(val manifest: WindowsManifest, val setup: File)
 
 fun resolveWindowsDeployPackage(workspace: File): WindowsDeployPackage {
     val manifest = readWindowsManifest(workspace.resolve("windows/manifest.json"))
-    val setup = regularWindowsFile(workspace.resolve("windows/dist/${manifest.applicationId}-${manifest.version}.exe"))
-    check(setup.length() in 1..(1024L * 1024 * 1024)) { "Invalid Windows Setup size." }
-    assertWindowsVersion(readWindowsBinary(setup), manifest.version)
+    val setup = verifyWindowsDistribution(workspace)
     logger.lifecycle("Verified Windows installer: {} (version {}, build {})", setup, manifest.version, manifest.build)
     return WindowsDeployPackage(manifest, setup)
 }
@@ -629,7 +626,7 @@ fun deployWindowsDistribution(workspace: File, artifact: WindowsDeployPackage = 
 fun deployLegacyWindowsDistribution(workspace: File) {
     val token = windowsDeployToken(workspace)
     val setup = verifyWindowsDistribution(workspace)
-    val manifest = readWindowsManifest(workspace.resolve("windows/RemoteKeys/manifest.json"))
+    val manifest = readWindowsManifest(workspace.resolve("windows/manifest.json"))
     println("Deploying verified Windows bundle: " + setup.name)
     uploadVnappsPackage(VnappsUpload(setup, token,
         "https://apps.vnapps.com/update/" + manifest.applicationId + "/details/update"), manifest.applicationId)
@@ -1208,15 +1205,9 @@ tasks.register("windows-version") {
     dependsOn("vc-innit")
 }
 
-tasks.register("windows-setup") {
-    group = "distribution"
-    description = "Build Release x86/x64 and the common Setup for the current manifest, without incrementing or deploying."
-    doLast { buildWindowsDistribution(workspaceRoot, providers.gradleProperty("innoCompiler").orNull, false) }
-}
-
 tasks.register("windows-verify") {
     group = "distribution"
-    description = "Verify the current windows/dist installer against windows/manifest.json without rebuilding or uploading."
+    description = "Verify the current root dist installer against windows/manifest.json without rebuilding or uploading."
     doLast {
         if (workspaceRoot.resolve("windows/manifest.json").isFile) resolveWindowsDeployPackage(workspaceRoot)
         else verifyWindowsDistribution(workspaceRoot)
@@ -1239,6 +1230,25 @@ val windowsProjectBuildTask = tasks.register<GradleBuild>("windowsProjectBuild")
         if (projectBuild.name != "build.gradle.kts") buildFile = projectBuild
         tasks = listOf("build")
     }
+}
+
+val windowsProjectSetupTask = tasks.register<GradleBuild>("windowsProjectSetup") {
+    onlyIf { windowsProjectBuild != null }
+    doFirst {
+        val projectBuild = windowsProjectBuild ?: error("Windows project build not found.")
+        regularWindowsFile(projectBuild)
+        dir = windowsDir
+        if (projectBuild.name != "build.gradle.kts") buildFile = projectBuild
+        tasks = listOf("windows-setup")
+    }
+}
+
+tasks.register("windows-setup") {
+    group = "distribution"
+    description = "Build and verify the current Windows installer without incrementing or deploying."
+    if (windowsProjectBuild != null) dependsOn(windowsProjectSetupTask)
+    else doLast { buildWindowsDistribution(workspaceRoot, providers.gradleProperty("innoCompiler").orNull, false) }
+    if (windowsProjectBuild != null) doLast { resolveWindowsDeployPackage(workspaceRoot) }
 }
 
 val windowsTask = tasks.register("windows") {
