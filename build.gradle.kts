@@ -43,6 +43,78 @@ import java.security.KeyFactory
 import java.security.Signature
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Base64
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
+import javax.inject.Inject
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import org.gradle.build.event.BuildEventsListenerRegistry
+import org.gradle.tooling.events.FinishEvent
+import org.gradle.tooling.events.OperationCompletionListener
+import org.gradle.tooling.events.task.TaskFinishEvent
+import org.gradle.tooling.events.task.TaskFailureResult
+import org.gradle.tooling.events.task.TaskSkippedResult
+import org.gradle.tooling.events.task.TaskSuccessResult
+
+abstract class CrossBuildTaskTiming : BuildService<BuildServiceParameters.None>, OperationCompletionListener {
+    override fun onFinish(event: FinishEvent) {
+        if (event !is TaskFinishEvent) return
+        val result = event.result
+        val seconds = (result.endTime - result.startTime) / 1000.0
+        val status = when (result) {
+            is TaskFailureResult -> "FAILED"
+            is TaskSkippedResult -> "SKIPPED"
+            is TaskSuccessResult -> when {
+                result.isFromCache -> "FROM-CACHE"
+                result.isUpToDate -> "UP-TO-DATE"
+                else -> "SUCCESS"
+            }
+            else -> "FINISHED"
+        }
+        println(String.format(Locale.ROOT, "[TIME] %s: %.2f s (%s)", event.descriptor.taskPath, seconds, status))
+    }
+}
+
+abstract class CrossBuildTimingRegistry {
+    @get:Inject abstract val registry: BuildEventsListenerRegistry
+}
+
+val taskTiming = gradle.sharedServices.registerIfAbsent("crossBuildTaskTiming", CrossBuildTaskTiming::class.java) {}
+objects.newInstance(CrossBuildTimingRegistry::class.java).registry.onTaskCompletion(taskTiming)
+
+// Child Gradle invocations have their own event registry. Keep their logger here too.
+val androidTaskTimingInit = """
+import javax.inject.Inject
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import org.gradle.build.event.BuildEventsListenerRegistry
+import org.gradle.tooling.events.OperationCompletionListener
+import org.gradle.tooling.events.task.TaskFinishEvent
+import org.gradle.tooling.events.task.TaskFailureResult
+import org.gradle.tooling.events.task.TaskSkippedResult
+import org.gradle.tooling.events.task.TaskSuccessResult
+
+abstract class CrossBuildAndroidTiming implements BuildService<BuildServiceParameters.None>, OperationCompletionListener {
+    void onFinish(org.gradle.tooling.events.FinishEvent event) {
+        if (!(event instanceof TaskFinishEvent)) return
+        def result = event.result
+        def status = result instanceof TaskFailureResult ? 'FAILED' :
+            result instanceof TaskSkippedResult ? 'SKIPPED' :
+            result instanceof TaskSuccessResult && result.fromCache ? 'FROM-CACHE' :
+            result instanceof TaskSuccessResult && result.upToDate ? 'UP-TO-DATE' : 'SUCCESS'
+        println(String.format(java.util.Locale.ROOT, '[TIME] %s: %.2f s (%s)',
+            event.descriptor.taskPath, (result.endTime - result.startTime) / 1000.0d, status))
+    }
+}
+abstract class CrossBuildAndroidRegistry {
+    @Inject abstract BuildEventsListenerRegistry getRegistry()
+}
+gradle.rootProject {
+    def timing = gradle.sharedServices.registerIfAbsent('crossBuildAndroidTiming', CrossBuildAndroidTiming) {}
+    objects.newInstance(CrossBuildAndroidRegistry).registry.onTaskCompletion(timing)
+}
+""".trimIndent()
 
 var buildtime = java.text.SimpleDateFormat("HH:mm dd/MM/yy").format(java.util.Date())
 var buildNumber = 1
@@ -51,7 +123,8 @@ var localVersion = "$buildMajor.${buildNumber}"
 val isWindows = Os.isFamily(Os.FAMILY_WINDOWS)
 val BuildMess = ""
 
-val workspaceRoot = rootDir.parentFile ?: rootDir
+// Resolve from this build file, regardless of the caller's working directory.
+val workspaceRoot = buildFile.parentFile.parentFile ?: rootDir
 val androidProjectDir = workspaceRoot.resolve("android")
 
 fun requireAndroidProjectDir(androidDir: File = androidProjectDir): File {
@@ -86,10 +159,17 @@ fun runAndroidGradle(androidDir: File, vararg args: String) {
         println("Android Gradle wrapper not found; using Gradle from PATH.")
         "gradle"
     }
-    val command = if (windows) listOf("cmd.exe", "/d", "/c", gradle) + args else listOf(gradle) + args
-    val process = ProcessBuilder(command).directory(androidDir).redirectErrorStream(true).start()
-    process.inputStream.bufferedReader().useLines { lines -> lines.forEach { println(it) } }
-    check(process.waitFor() == 0) { "Android Gradle step failed: ${args.joinToString(" ")}" }
+    val timingScript = Files.createTempFile("crossbuild-task-timing-", ".gradle").toFile()
+    try {
+        timingScript.writeText(androidTaskTimingInit, Charsets.UTF_8)
+        val timedArgs = args.toList() + listOf("--init-script", timingScript.absolutePath)
+        val command = if (windows) listOf("cmd.exe", "/d", "/c", gradle) + timedArgs else listOf(gradle) + timedArgs
+        val process = ProcessBuilder(command).directory(androidDir).redirectErrorStream(true).start()
+        process.inputStream.bufferedReader().useLines { lines -> lines.forEach { println(it) } }
+        check(process.waitFor() == 0) { "Android Gradle step failed: ${args.joinToString(" ")}" }
+    } finally {
+        if (!timingScript.delete()) timingScript.deleteOnExit()
+    }
 }
 
 fun buildAndroidRelease(androidDir: File) {
@@ -996,6 +1076,66 @@ fun playEnv(file: File): Map<String, String> {
 
 fun playFile(root: File, path: String): File = File(path).let { if (it.isAbsolute) it else root.resolve(path) }
 
+fun playTodayNote(text: String, today: LocalDate): String? {
+    val lines = text.removePrefix("\uFEFF").lines()
+    val headings = lines.indices.filter { lines[it].trim().startsWith("####") }
+    val formats = listOf("uuuu-MM-dd", "dd-MM-uuuu").map {
+        DateTimeFormatter.ofPattern(it).withResolverStyle(ResolverStyle.STRICT)
+    }
+    val matches = mutableListOf<Int>()
+    for (index in headings) {
+        val value = Regex("^####\\s+(\\d{4}-\\d{2}-\\d{2}|\\d{2}-\\d{2}-\\d{4})\\s*$")
+            .matchEntire(lines[index].trim())?.groupValues?.get(1) ?: return null
+        val date = formats.firstNotNullOfOrNull { format ->
+            runCatching { LocalDate.parse(value, format) }.getOrNull()
+        } ?: return null
+        if (date == today) matches.add(index)
+    }
+    // Duplicate dates are ambiguous; never send an older day's notes as fallback.
+    val start = matches.singleOrNull()?.plus(1) ?: return null
+    val end = (start until lines.size).firstOrNull {
+        Regex("^#{1,6}(?:\\s|$)").containsMatchIn(lines[it].trim())
+    } ?: lines.size
+    var note = lines.subList(start, end).joinToString("\n").trim()
+    // Keep whole leading lines, including their newline characters in the limit.
+    while (note.codePointCount(0, note.length) > 500) {
+        note = note.substringBeforeLast("\n", "").trimEnd()
+    }
+    return note.takeIf { it.isNotBlank() }
+}
+
+fun playReleaseNotes(root: File, configured: String?, warn: (String) -> Unit): List<Map<String, String>> {
+    if (configured.isNullOrBlank()) return emptyList()
+    val entries = runCatching { JsonSlurper().parseText(configured) as? List<*> }.getOrNull()
+    if (entries == null) {
+        warn("RELEASE_NOTE skipped: expected a JSON array of language/file objects.")
+        return emptyList()
+    }
+    val today = LocalDate.now() // Local date/time zone of the machine running Gradle.
+    val notes = mutableListOf<Map<String, String>>()
+    val languages = mutableSetOf<String>()
+    for (entry in entries) {
+        val item = entry as? Map<*, *>
+        val language = item?.keys?.singleOrNull() as? String
+        val path = if (language != null) item?.get(language) as? String else null
+        if (language == null || !Regex("[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*").matches(language) || path.isNullOrBlank()) {
+            warn("RELEASE_NOTE entry skipped: invalid language/file object.")
+            continue
+        }
+        if (!languages.add(language.lowercase(Locale.ROOT))) {
+            warn("RELEASE_NOTE skipped: duplicate language.")
+            return emptyList()
+        }
+        val note = runCatching { playTodayNote(playFile(root, path).readText(Charsets.UTF_8), today) }.getOrNull()
+        if (note == null) {
+            warn("Release note for $language skipped: missing file, invalid date/section, no note for $today, or no complete leading line within 500 characters.")
+        } else {
+            notes.add(mapOf("language" to language, "text" to note))
+        }
+    }
+    return notes
+}
+
 class GooglePlayUpload {
     private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build()
     private var accessToken: String? = null
@@ -1047,7 +1187,7 @@ class GooglePlayUpload {
             ?: error("Google OAuth did not return an access token.")
     }
 
-    fun upload(bundle: File, packageName: String, track: String): Long {
+    fun upload(bundle: File, packageName: String, track: String, releaseNotes: List<Map<String, String>>): Long {
         val app = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$packageName/edits"
         val id = (json("POST", app, emptyMap<String, Any>())["id"] as? String)?.takeIf { it.isNotBlank() }
             ?: error("Google Play did not return an edit ID.")
@@ -1065,7 +1205,9 @@ class GooglePlayUpload {
             val releases = (current["releases"] as? List<*>)?.map {
                 it as? Map<*, *> ?: error("Invalid Google Play track release.")
             }?.filter { it["status"] != "draft" }?.toMutableList() ?: mutableListOf<Map<*, *>>()
-            releases.add(mapOf("versionCodes" to listOf(code.toString()), "status" to "draft"))
+            val release = mutableMapOf<String, Any>("versionCodes" to listOf(code.toString()), "status" to "draft")
+            if (releaseNotes.isNotEmpty()) release["releaseNotes"] = releaseNotes
+            releases.add(release)
             json("PUT", trackUrl, mapOf("track" to track, "releases" to releases))
             json("POST", "$edit:validate")
             committing = true
@@ -1092,18 +1234,29 @@ tasks.register("publishGooglePlay") {
             (bundleTask.state.executed && bundleTask.state.failure == null && !bundleTask.state.skipped)
     }
     doLast {
-        val root = rootDir.parentFile ?: error("Run from project root with: gradle -p build-tools publishGooglePlay")
+        val root = workspaceRoot.canonicalFile
         val manifestFile = root.resolve("android/manifest.json")
         check(manifestFile.isFile) { "Android manifest not found in project root." }
-        val env = playEnv(root.resolve(".env").takeIf { it.isFile } ?: rootDir.resolve(".env"))
+        val envFile = root.resolve(".env").takeIf { it.isFile } ?: buildFile.parentFile.resolve(".env")
+        val env = playEnv(envFile)
+        val releaseNotes = playReleaseNotes(root, env["RELEASE_NOTE"]) { logger.warn(it) }
         val configuredKey = env["GOOGLE_PLAY_KEY"]?.takeIf { it.isNotBlank() }
             ?: error("Set GOOGLE_PLAY_KEY in .env to service-account JSON or a JSON file path.")
+        val keyText = if (configuredKey.trimStart().startsWith("{")) configuredKey else {
+            val keyFile = playFile(root, configuredKey.trim()).canonicalFile
+            check(keyFile.isFile) {
+                "Google Play key file not found: $keyFile (project root: $root; config: ${envFile.canonicalFile})."
+            }
+            try {
+                keyFile.readText(Charsets.UTF_8)
+            } catch (_: IOException) {
+                error("Google Play key file is not readable: $keyFile")
+            }
+        }
         val credentials = try {
-            val text = if (configuredKey.trimStart().startsWith("{")) configuredKey
-                else playFile(root, configuredKey).readText(Charsets.UTF_8)
-            JsonSlurper().parseText(text) as? Map<*, *> ?: error("Invalid JSON")
+            JsonSlurper().parseText(keyText.removePrefix("\uFEFF")) as? Map<*, *> ?: error("Invalid JSON")
         } catch (_: Exception) {
-            error("GOOGLE_PLAY_KEY must contain service-account JSON or a readable JSON file path relative to project root.")
+            error("GOOGLE_PLAY_KEY contains invalid JSON. Expected service-account JSON or a path relative to $root.")
         }
         check(credentials["type"] == "service_account") { "GOOGLE_PLAY_KEY must be a service account." }
         val email = (credentials["client_email"] as? String)?.takeIf { it.contains('@') }
@@ -1140,7 +1293,7 @@ tasks.register("publishGooglePlay") {
         } else {
             val publisher = GooglePlayUpload()
             publisher.authenticate(email, privateKey)
-            val code = publisher.upload(bundle, packageName, track)
+            val code = publisher.upload(bundle, packageName, track, releaseNotes)
             logger.lifecycle("Uploaded versionCode {} to {} as a draft. Publish manually in Play Console.", code, track)
         }
     }
