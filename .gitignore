@@ -4,3 +4,4 @@
 /dist/
 /test/
 /settings.gradle.kts
+.env

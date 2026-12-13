@@ -1,5 +1,4 @@
-//version 1.1.5
-// Windows: gradle windows|
+//version 1.1.6
 // This project uses the installed Gradle. Do not generate Wrapper files.
 import org.apache.tools.ant.taskdefs.condition.Os
 import java.io.File
@@ -40,6 +39,10 @@ import javax.xml.parsers.DocumentBuilderFactory
 import groovy.json.JsonOutput
 import java.io.IOException
 import java.util.Locale
+import java.security.KeyFactory
+import java.security.Signature
+import java.security.spec.PKCS8EncodedKeySpec
+import java.util.Base64
 
 var buildtime = java.text.SimpleDateFormat("HH:mm dd/MM/yy").format(java.util.Date())
 var buildNumber = 1
@@ -498,18 +501,14 @@ tasks.register("wear-bundle") {
 
 tasks.register("global-bundle") {
     group = "distribution"
-    description = "Clean the global module, increment the Android version, and create its release bundle."
+    description = "Clean the global module, increment the Android version, build its bundle, and upload it to Google Play."
+    finalizedBy("publishGooglePlay")
     doLast {
         val androidDir = androidProjectDir
         check(androidDir.resolve("global").isDirectory) { "Global module not found: ${androidDir.resolve("global")}" }
         runAndroidGradle(androidDir, ":global:clean", "--no-daemon", "--console=plain")
         incrementAndroidVersion(androidDir)
         runAndroidGradle(androidDir, ":global:bundleRelease", "--no-daemon", "--console=plain")
-        var output = androidDir.resolve("global/build/outputs/bundle/release")
-        if(!output.isDirectory) {
-            output = androidDir.resolve("global/build/outputs/bundle/globalRelease")
-        }
-        if (isWindows) ProcessBuilder("explorer.exe", output.absolutePath).start()
     }
 }
 
@@ -967,5 +966,182 @@ tasks.register("deploy") {
     doLast {
         if (windowsUploadedInThisRun) logger.lifecycle("Windows bundle was already deployed by the windows task.")
         else deployWindowsDistribution(workspaceRoot)
+    }
+}
+fun playEnv(file: File): Map<String, String> {
+    check(file.isFile) { "Missing .env. See build-tools/.env-sample." }
+    val lines = file.readText(Charsets.UTF_8).removePrefix("\uFEFF").lines()
+    val values = mutableMapOf<String, String>()
+    var index = 0
+    while (index < lines.size) {
+        val line = lines[index++].trim()
+        if (line.isEmpty() || line.startsWith("#")) continue
+        val match = Regex("^(?:export\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(.*)$").matchEntire(line)
+            ?: error("Invalid .env assignment at line $index.")
+        var value = match.groupValues[2].trim()
+        if (value.startsWith('"') || value.startsWith('\'')) {
+            val quote = value.first()
+            while (value.length < 2 || value.last() != quote) {
+                check(index < lines.size) { "Unclosed .env value for ${match.groupValues[1]}." }
+                value += "\n" + lines[index++]
+            }
+            value = value.substring(1, value.length - 1)
+        } else {
+            value = value.replace(Regex("\\s+#.*$"), "").trimEnd()
+        }
+        values[match.groupValues[1]] = value
+    }
+    return values
+}
+
+fun playFile(root: File, path: String): File = File(path).let { if (it.isAbsolute) it else root.resolve(path) }
+
+class GooglePlayUpload {
+    private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build()
+    private var accessToken: String? = null
+
+    fun request(method: String, url: String, body: HttpRequest.BodyPublisher? = null,
+                contentType: String = "application/json"): Map<*, *> {
+        val builder = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(10))
+        accessToken?.let { builder.header("Authorization", "Bearer $it") }
+        if (body != null) builder.header("Content-Type", contentType)
+        val request = builder.method(method, body ?: HttpRequest.BodyPublishers.noBody()).build()
+        val response = try {
+            client.send(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            error("Google Play upload interrupted.")
+        } catch (_: IOException) {
+            error("Google Play request failed: network error or timeout.")
+        }
+        check(response.statusCode() in 200..299) {
+            // Do not log keys, tokens, or raw responses.
+            "Google Play request failed: HTTP ${response.statusCode()}."
+        }
+        if (response.body().isBlank()) return emptyMap<String, Any>()
+        return JsonSlurper().parseText(response.body()) as? Map<*, *> ?: error("Invalid Google Play response.")
+    }
+
+    fun json(method: String, url: String, value: Any? = null): Map<*, *> =
+        request(method, url, value?.let { HttpRequest.BodyPublishers.ofString(JsonOutput.toJson(it), Charsets.UTF_8) })
+
+    fun authenticate(email: String, privateKey: java.security.PrivateKey) {
+        fun encoded(value: Any) = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(JsonOutput.toJson(value).toByteArray(Charsets.UTF_8))
+        val now = Instant.now().epochSecond
+        val header = encoded(mapOf("alg" to "RS256", "typ" to "JWT"))
+        val claims = encoded(mapOf("iss" to email, "scope" to "https://www.googleapis.com/auth/androidpublisher",
+            "aud" to "https://oauth2.googleapis.com/token", "iat" to now, "exp" to now + 3600))
+        val input = "$header.$claims"
+        val signer = Signature.getInstance("SHA256withRSA")
+        signer.initSign(privateKey)
+        signer.update(input.toByteArray(Charsets.UTF_8))
+        val signature = Base64.getUrlEncoder().withoutPadding().encodeToString(signer.sign())
+        val form = mapOf("grant_type" to "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion" to "$input.$signature").entries.joinToString("&") {
+                URLEncoder.encode(it.key, "UTF-8") + "=" + URLEncoder.encode(it.value, "UTF-8")
+            }
+        val result = request("POST", "https://oauth2.googleapis.com/token",
+            HttpRequest.BodyPublishers.ofString(form), "application/x-www-form-urlencoded")
+        accessToken = (result["access_token"] as? String)?.takeIf { it.isNotBlank() }
+            ?: error("Google OAuth did not return an access token.")
+    }
+
+    fun upload(bundle: File, packageName: String, track: String): Long {
+        val app = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$packageName/edits"
+        val id = (json("POST", app, emptyMap<String, Any>())["id"] as? String)?.takeIf { it.isNotBlank() }
+            ?: error("Google Play did not return an edit ID.")
+        val edit = "$app/${URLEncoder.encode(id, "UTF-8")}"
+        var committing = false
+        try {
+            val uploaded = request("POST",
+                "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/$packageName/edits/${URLEncoder.encode(id, "UTF-8")}/bundles?uploadType=media",
+                HttpRequest.BodyPublishers.ofFile(bundle.toPath()), "application/octet-stream")
+            val code = (uploaded["versionCode"] as? Number)?.toLong()?.takeIf { it > 0 }
+                ?: error("Upload response has no valid versionCode.")
+            val trackUrl = "$edit/tracks/${URLEncoder.encode(track, "UTF-8")}"
+            // Keep active releases; replace only the previous draft on this track.
+            val current = json("GET", trackUrl)
+            val releases = (current["releases"] as? List<*>)?.map {
+                it as? Map<*, *> ?: error("Invalid Google Play track release.")
+            }?.filter { it["status"] != "draft" }?.toMutableList() ?: mutableListOf<Map<*, *>>()
+            releases.add(mapOf("versionCodes" to listOf(code.toString()), "status" to "draft"))
+            json("PUT", trackUrl, mapOf("track" to track, "releases" to releases))
+            json("POST", "$edit:validate")
+            committing = true
+            json("POST", "$edit:commit")
+            return code
+        } catch (failure: Exception) {
+            if (!committing && !Thread.currentThread().isInterrupted) {
+                runCatching { json("DELETE", edit) }
+            } else if (committing) {
+                System.err.println("Commit was attempted. Check Play Console before retrying; it may have succeeded.")
+            }
+            throw failure
+        }
+    }
+}
+
+tasks.register("publishGooglePlay") {
+    group = "distribution"
+    description = "Upload the existing global-bundle AAB to Google Play as a draft, without rebuilding."
+    mustRunAfter("global-bundle")
+    onlyIf {
+        val bundleTask = tasks.named("global-bundle").get()
+        !gradle.taskGraph.hasTask(bundleTask) ||
+            (bundleTask.state.executed && bundleTask.state.failure == null && !bundleTask.state.skipped)
+    }
+    doLast {
+        val root = rootDir.parentFile ?: error("Run from project root with: gradle -p build-tools publishGooglePlay")
+        val manifestFile = root.resolve("android/manifest.json")
+        check(manifestFile.isFile) { "Android manifest not found in project root." }
+        val env = playEnv(root.resolve(".env").takeIf { it.isFile } ?: rootDir.resolve(".env"))
+        val configuredKey = env["GOOGLE_PLAY_KEY"]?.takeIf { it.isNotBlank() }
+            ?: error("Set GOOGLE_PLAY_KEY in .env to service-account JSON or a JSON file path.")
+        val credentials = try {
+            val text = if (configuredKey.trimStart().startsWith("{")) configuredKey
+                else playFile(root, configuredKey).readText(Charsets.UTF_8)
+            JsonSlurper().parseText(text) as? Map<*, *> ?: error("Invalid JSON")
+        } catch (_: Exception) {
+            error("GOOGLE_PLAY_KEY must contain service-account JSON or a readable JSON file path relative to project root.")
+        }
+        check(credentials["type"] == "service_account") { "GOOGLE_PLAY_KEY must be a service account." }
+        val email = (credentials["client_email"] as? String)?.takeIf { it.contains('@') }
+            ?: error("Service-account client_email is missing.")
+        val privateKey = try {
+            val pem = credentials["private_key"] as? String ?: error("Missing private_key")
+            check(pem.contains("-----BEGIN PRIVATE KEY-----"))
+            val der = Base64.getDecoder().decode(pem.replace(Regex("-----[^-]+-----|\\s"), ""))
+            KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(der))
+        } catch (_: Exception) {
+            error("Invalid RSA PKCS#8 private_key in GOOGLE_PLAY_KEY.")
+        }
+        val manifest = JsonSlurper().parse(manifestFile) as Map<*, *>
+        val packageName = env["GOOGLE_PLAY_PACKAGE_NAME"] ?: manifest["applicationId"] as? String
+            ?: error("Missing Android applicationId.")
+        check(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+").matches(packageName)) { "Invalid applicationId." }
+        val track = env["GOOGLE_PLAY_TRACK"] ?: "internal"
+        check(track.isNotBlank()) { "GOOGLE_PLAY_TRACK cannot be empty." }
+        val bundle = env["GOOGLE_PLAY_AAB"]?.takeIf { it.isNotBlank() }?.let { playFile(root, it) } ?: run {
+            // Same primary/fallback output directories as the global-bundle task.
+            val primary = root.resolve("android/global/build/outputs/bundle/release")
+            val directory = primary.takeIf { it.isDirectory }
+                ?: root.resolve("android/global/build/outputs/bundle/globalRelease")
+            val candidates = directory.listFiles()?.filter { it.isFile && it.extension.equals("aab", true) }.orEmpty()
+            check(candidates.size == 1) { "Expected one global-bundle AAB; found ${candidates.size}. Set GOOGLE_PLAY_AAB explicitly." }
+            candidates.single()
+        }
+        check(bundle.isFile && bundle.extension.equals("aab", true) && bundle.length() > 0) { "AAB file is missing or empty." }
+        logger.lifecycle("AAB: {}\nPackage: {}\nTrack: {}\nStatus: draft", bundle, packageName, track)
+        val dryRun = providers.gradleProperty("publishDryRun").orNull ?: "false"
+        check(dryRun == "true" || dryRun == "false") { "publishDryRun must be true or false." }
+        if (dryRun == "true") {
+            logger.lifecycle("Preflight OK. No network requests were made.")
+        } else {
+            val publisher = GooglePlayUpload()
+            publisher.authenticate(email, privateKey)
+            val code = publisher.upload(bundle, packageName, track)
+            logger.lifecycle("Uploaded versionCode {} to {} as a draft. Publish manually in Play Console.", code, track)
+        }
     }
 }

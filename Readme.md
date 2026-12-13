@@ -2,7 +2,9 @@
 
 [English](Readme.en.md) | [Tiếng Việt](Readme.md)
 
-Version 1.1.5
+Version 1.1.6
+
+
 
 ## Cài đặt crossbuild ở dự án:
 ```
