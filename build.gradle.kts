@@ -565,7 +565,7 @@ tasks.register("build-apk") {
 
 tasks.register("wear-bundle") {
     group = "distribution"
-    description = "Clean Wear OS, increment the Android version, and create its global bundle."
+    description = "Build the Wear OS AAB and upload it to Google Play as a draft."
     doLast {
         val androidDir = androidProjectDir
         check(androidDir.resolve("wear").isDirectory) { "Wear OS module not found: ${androidDir.resolve("wear")}" }
@@ -575,7 +575,7 @@ tasks.register("wear-bundle") {
         val output = androidDir.resolve("wear/build/outputs/bundle/globalRelease")
         check(output.isDirectory) { "Wear OS bundle directory not found: $output" }
         logger.lifecycle("Wear OS bundle directory: {}", output)
-        if (isWindows) ProcessBuilder("explorer.exe", output.absolutePath).start()
+        publishPlayBundle(this, wear = true)
     }
 }
 
@@ -1234,67 +1234,78 @@ tasks.register("publishGooglePlay") {
             (bundleTask.state.executed && bundleTask.state.failure == null && !bundleTask.state.skipped)
     }
     doLast {
-        val root = workspaceRoot.canonicalFile
-        val manifestFile = root.resolve("android/manifest.json")
-        check(manifestFile.isFile) { "Android manifest not found in project root." }
-        val envFile = root.resolve(".env").takeIf { it.isFile } ?: buildFile.parentFile.resolve(".env")
-        val env = playEnv(envFile)
-        val releaseNotes = playReleaseNotes(root, env["RELEASE_NOTE"]) { logger.warn(it) }
-        val configuredKey = env["GOOGLE_PLAY_KEY"]?.takeIf { it.isNotBlank() }
-            ?: error("Set GOOGLE_PLAY_KEY in .env to service-account JSON or a JSON file path.")
-        val keyText = if (configuredKey.trimStart().startsWith("{")) configuredKey else {
-            val keyFile = playFile(root, configuredKey.trim()).canonicalFile
-            check(keyFile.isFile) {
-                "Google Play key file not found: $keyFile (project root: $root; config: ${envFile.canonicalFile})."
-            }
-            try {
-                keyFile.readText(Charsets.UTF_8)
-            } catch (_: IOException) {
-                error("Google Play key file is not readable: $keyFile")
-            }
+        publishPlayBundle(this, wear = false)
+    }
+}
+
+fun publishPlayBundle(task: org.gradle.api.Task, wear: Boolean) {
+    val root = workspaceRoot.canonicalFile
+    val manifestFile = androidProjectDir.resolve(if (wear) "wear/manifest.json" else "manifest.json")
+    check(manifestFile.isFile) { "Android manifest not found in project root." }
+    val toolsEnv = task.project.buildFile.parentFile.resolve(".env")
+    val envFile = if (wear) toolsEnv else root.resolve(".env").takeIf { it.isFile } ?: toolsEnv
+    val env = playEnv(envFile)
+    val releaseNotes = playReleaseNotes(root, env["RELEASE_NOTE"]) { task.logger.warn(it) }
+    val configuredKey = env["GOOGLE_PLAY_KEY"]?.takeIf { it.isNotBlank() }
+        ?: error("Set GOOGLE_PLAY_KEY in .env to service-account JSON or a JSON file path.")
+    val keyText = if (configuredKey.trimStart().startsWith("{")) configuredKey else {
+        val keyFile = playFile(root, configuredKey.trim()).canonicalFile
+        check(keyFile.isFile) {
+            "Google Play key file not found: $keyFile (project root: $root; config: ${envFile.canonicalFile})."
         }
-        val credentials = try {
-            JsonSlurper().parseText(keyText.removePrefix("\uFEFF")) as? Map<*, *> ?: error("Invalid JSON")
-        } catch (_: Exception) {
-            error("GOOGLE_PLAY_KEY contains invalid JSON. Expected service-account JSON or a path relative to $root.")
+        try {
+            keyFile.readText(Charsets.UTF_8)
+        } catch (_: IOException) {
+            error("Google Play key file is not readable: $keyFile")
         }
-        check(credentials["type"] == "service_account") { "GOOGLE_PLAY_KEY must be a service account." }
-        val email = (credentials["client_email"] as? String)?.takeIf { it.contains('@') }
-            ?: error("Service-account client_email is missing.")
-        val privateKey = try {
-            val pem = credentials["private_key"] as? String ?: error("Missing private_key")
-            check(pem.contains("-----BEGIN PRIVATE KEY-----"))
-            val der = Base64.getDecoder().decode(pem.replace(Regex("-----[^-]+-----|\\s"), ""))
-            KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(der))
-        } catch (_: Exception) {
-            error("Invalid RSA PKCS#8 private_key in GOOGLE_PLAY_KEY.")
-        }
-        val manifest = JsonSlurper().parse(manifestFile) as Map<*, *>
-        val packageName = env["GOOGLE_PLAY_PACKAGE_NAME"] ?: manifest["applicationId"] as? String
-            ?: error("Missing Android applicationId.")
-        check(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+").matches(packageName)) { "Invalid applicationId." }
-        val track = env["GOOGLE_PLAY_TRACK"] ?: "internal"
-        check(track.isNotBlank()) { "GOOGLE_PLAY_TRACK cannot be empty." }
-        val bundle = env["GOOGLE_PLAY_AAB"]?.takeIf { it.isNotBlank() }?.let { playFile(root, it) } ?: run {
-            // Same primary/fallback output directories as the global-bundle task.
-            val primary = root.resolve("android/global/build/outputs/bundle/release")
-            val directory = primary.takeIf { it.isDirectory }
-                ?: root.resolve("android/global/build/outputs/bundle/globalRelease")
-            val candidates = directory.listFiles()?.filter { it.isFile && it.extension.equals("aab", true) }.orEmpty()
-            check(candidates.size == 1) { "Expected one global-bundle AAB; found ${candidates.size}. Set GOOGLE_PLAY_AAB explicitly." }
-            candidates.single()
-        }
-        check(bundle.isFile && bundle.extension.equals("aab", true) && bundle.length() > 0) { "AAB file is missing or empty." }
-        logger.lifecycle("AAB: {}\nPackage: {}\nTrack: {}\nStatus: draft", bundle, packageName, track)
-        val dryRun = providers.gradleProperty("publishDryRun").orNull ?: "false"
-        check(dryRun == "true" || dryRun == "false") { "publishDryRun must be true or false." }
-        if (dryRun == "true") {
-            logger.lifecycle("Preflight OK. No network requests were made.")
-        } else {
-            val publisher = GooglePlayUpload()
-            publisher.authenticate(email, privateKey)
-            val code = publisher.upload(bundle, packageName, track, releaseNotes)
-            logger.lifecycle("Uploaded versionCode {} to {} as a draft. Publish manually in Play Console.", code, track)
-        }
+    }
+    val credentials = try {
+        JsonSlurper().parseText(keyText.removePrefix("\uFEFF")) as? Map<*, *> ?: error("Invalid JSON")
+    } catch (_: Exception) {
+        error("GOOGLE_PLAY_KEY contains invalid JSON. Expected service-account JSON or a path relative to $root.")
+    }
+    check(credentials["type"] == "service_account") { "GOOGLE_PLAY_KEY must be a service account." }
+    val email = (credentials["client_email"] as? String)?.takeIf { it.contains('@') }
+        ?: error("Service-account client_email is missing.")
+    val privateKey = try {
+        val pem = credentials["private_key"] as? String ?: error("Missing private_key")
+        check(pem.contains("-----BEGIN PRIVATE KEY-----"))
+        val der = Base64.getDecoder().decode(pem.replace(Regex("-----[^-]+-----|\\s"), ""))
+        KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(der))
+    } catch (_: Exception) {
+        error("Invalid RSA PKCS#8 private_key in GOOGLE_PLAY_KEY.")
+    }
+    val manifest = JsonSlurper().parse(manifestFile) as Map<*, *>
+    val packageOverride = if (wear) env["GOOGLE_PLAY_WEAR_PACKAGE_NAME"] else env["GOOGLE_PLAY_PACKAGE_NAME"]
+    val packageName = packageOverride ?: manifest["applicationId"] as? String
+        ?: error("Missing Android applicationId.")
+    check(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+").matches(packageName)) { "Invalid applicationId." }
+    val track = (if (wear) env["GOOGLE_PLAY_WEAR_TRACK"] else null) ?: env["GOOGLE_PLAY_TRACK"] ?: "internal"
+    check(track.isNotBlank()) { "GOOGLE_PLAY_TRACK cannot be empty." }
+    val bundle = if (wear) {
+        val directory = androidProjectDir.resolve("wear/build/outputs/bundle/globalRelease")
+        val candidates = directory.listFiles()?.filter { it.isFile && it.extension.equals("aab", true) }.orEmpty()
+        check(candidates.size == 1) { "Expected one Wear OS AAB in $directory; found ${candidates.size}." }
+        candidates.single()
+    } else env["GOOGLE_PLAY_AAB"]?.takeIf { it.isNotBlank() }?.let { playFile(root, it) } ?: run {
+        // Same primary/fallback output directories as the global-bundle task.
+        val primary = root.resolve("android/global/build/outputs/bundle/release")
+        val directory = primary.takeIf { it.isDirectory }
+            ?: root.resolve("android/global/build/outputs/bundle/globalRelease")
+        val candidates = directory.listFiles()?.filter { it.isFile && it.extension.equals("aab", true) }.orEmpty()
+        check(candidates.size == 1) { "Expected one global-bundle AAB; found ${candidates.size}. Set GOOGLE_PLAY_AAB explicitly." }
+        candidates.single()
+    }
+    check(bundle.isFile && bundle.extension.equals("aab", true) && bundle.length() > 0) { "AAB file is missing or empty." }
+    task.logger.lifecycle("AAB: {}\nPackage: {}\nTrack: {}\nStatus: draft", bundle, packageName, track)
+    val dryRun = task.project.providers.gradleProperty("publishDryRun").orNull ?: "false"
+    check(dryRun == "true" || dryRun == "false") { "publishDryRun must be true or false." }
+    if (dryRun == "true") {
+        task.logger.lifecycle("Preflight OK. No network requests were made.")
+    } else {
+        val publisher = GooglePlayUpload()
+        publisher.authenticate(email, privateKey)
+        val code = publisher.upload(bundle, packageName, track, releaseNotes)
+        task.logger.lifecycle("Uploaded versionCode {} to {} as a draft. Publish manually in Play Console.", code, track)
     }
 }
