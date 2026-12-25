@@ -224,6 +224,48 @@ fun checkedTree(directory: Path): List<Path> {
     }
 }
 
+tasks.register("clean") {
+    group = "build"
+    description = "Remove generated Android and UWP build outputs."
+
+    doLast {
+        val workspace = workspaceRoot.toPath().toAbsolutePath().normalize()
+        val android = listOf("Android", "android")
+            .map { workspace.resolve(it) }
+            .firstOrNull { Files.isDirectory(it) }
+            ?: workspace.resolve("Android")
+        val uwp = workspace.resolve("uwp")
+        val androidModules = android.toFile().listFiles()?.filter { module ->
+            module.isDirectory && listOf("build.gradle", "build.gradle.kts").any { module.resolve(it).isFile }
+        }.orEmpty()
+        val androidOutputs = listOf(android.resolve(".gradle"), android.resolve("build")) +
+            androidModules.map { it.toPath().resolve("build") }
+        val uwpProjects = uwp.toFile().listFiles()?.filter { project ->
+            project.isDirectory && project.listFiles()?.any {
+                it.isFile && it.extension.equals("csproj", ignoreCase = true)
+            } == true
+        }.orEmpty()
+        val uwpOutputs = uwpProjects.flatMap { project ->
+            listOf("bin", "obj", "AppPackages").map { project.toPath().resolve(it) }
+        }
+        val outputTrees = (androidOutputs + uwpOutputs)
+            .filterNot { Files.notExists(it, NOFOLLOW_LINKS) }
+            .associateWith { output ->
+                check(!Files.isSymbolicLink(output) && output.toRealPath() == output) {
+                    "Refusing redirected build output: $output"
+                }
+                checkedTree(output).asReversed()
+            }
+        outputTrees.forEach { (output, entries) ->
+            entries.forEach { Files.deleteIfExists(it) }
+            logger.lifecycle("Removed ${workspace.relativize(output)}")
+        }
+        if (outputTrees.isEmpty()) {
+            logger.lifecycle("No Android or UWP build outputs to remove.")
+        }
+    }
+}
+
 fun incrementUwpManifestVersion(root: File): Pair<String, String> {
     val manifest = root.resolve("uwp/manifest.json")
     check(manifest.isFile) { "Missing UWP manifest: $manifest" }
