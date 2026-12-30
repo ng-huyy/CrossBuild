@@ -1268,7 +1268,13 @@ class GooglePlayUpload {
             ?: error("Google OAuth did not return an access token.")
     }
 
-    fun upload(bundle: File, packageName: String, track: String, releaseNotes: List<Map<String, String>>): Long {
+    fun upload(
+        bundle: File,
+        packageName: String,
+        track: String,
+        releaseNotes: List<Map<String, String>>,
+        changesNotSentForReview: Boolean,
+    ): Long {
         val app = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$packageName/edits"
         val id = (json("create edit", "POST", app, emptyMap<String, Any>())["id"] as? String)?.takeIf { it.isNotBlank() }
             ?: error("Google Play did not return an edit ID.")
@@ -1290,9 +1296,10 @@ class GooglePlayUpload {
             if (releaseNotes.isNotEmpty()) release["releaseNotes"] = releaseNotes
             releases.add(release)
             json("update track", "PUT", trackUrl, mapOf("track" to track, "releases" to releases))
-            json("validate edit", "POST", "$edit:validate")
+            if (!changesNotSentForReview) json("validate edit", "POST", "$edit:validate")
+            val commitUrl = if (changesNotSentForReview) "$edit:commit?changesNotSentForReview=true" else "$edit:commit"
             committing = true
-            json("commit edit", "POST", "$edit:commit")
+            json("commit edit", "POST", commitUrl)
             return code
         } catch (failure: Exception) {
             if (!committing && !Thread.currentThread().isInterrupted) {
@@ -1326,6 +1333,10 @@ fun publishPlayBundle(task: org.gradle.api.Task, wear: Boolean) {
     val toolsDir = task.project.buildFile.parentFile
     val envFile = if (wear) toolsDir.resolve(".env") else globalPlayEnvFile(root, toolsDir)
     val env = playEnv(envFile)
+    val changesNotSentForReview = env["GOOGLE_PLAY_CHANGES_NOT_SENT_FOR_REVIEW"]?.let {
+        it.toBooleanStrictOrNull()
+            ?: error("GOOGLE_PLAY_CHANGES_NOT_SENT_FOR_REVIEW must be true or false.")
+    } ?: false
     val releaseNotes = playReleaseNotes(root, env["RELEASE_NOTE"]) { task.logger.warn(it) }
     val configuredKey = env["GOOGLE_PLAY_KEY"]?.takeIf { it.isNotBlank() }
         ?: error("Set GOOGLE_PLAY_KEY in .env to service-account JSON or a JSON file path.")
@@ -1386,7 +1397,7 @@ fun publishPlayBundle(task: org.gradle.api.Task, wear: Boolean) {
     } else {
         val publisher = GooglePlayUpload()
         publisher.authenticate(email, privateKey)
-        val code = publisher.upload(bundle, packageName, track, releaseNotes)
+        val code = publisher.upload(bundle, packageName, track, releaseNotes, changesNotSentForReview)
         task.logger.lifecycle("Uploaded versionCode {} to {} as a draft. Publish manually in Play Console.", code, track)
     }
 }
