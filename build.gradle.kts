@@ -1202,7 +1202,7 @@ class GooglePlayUpload {
     private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build()
     private var accessToken: String? = null
 
-    fun request(method: String, url: String, body: HttpRequest.BodyPublisher? = null,
+    private fun request(step: String, method: String, url: String, body: HttpRequest.BodyPublisher? = null,
                 contentType: String = "application/json"): Map<*, *> {
         val builder = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(10))
         accessToken?.let { builder.header("Authorization", "Bearer $it") }
@@ -1212,20 +1212,39 @@ class GooglePlayUpload {
             client.send(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            error("Google Play upload interrupted.")
+            error("Google Play $step interrupted.")
         } catch (_: IOException) {
-            error("Google Play request failed: network error or timeout.")
+            error("Google Play $step failed: network error or timeout.")
         }
+        val responseBody = response.body()
         check(response.statusCode() in 200..299) {
-            // Do not log keys, tokens, or raw responses.
-            "Google Play request failed: HTTP ${response.statusCode()}."
+            val detail = errorDetail(responseBody)?.let { " $it" }.orEmpty()
+            "Google Play $step failed: HTTP ${response.statusCode()}.$detail"
         }
-        if (response.body().isBlank()) return emptyMap<String, Any>()
-        return JsonSlurper().parseText(response.body()) as? Map<*, *> ?: error("Invalid Google Play response.")
+        if (responseBody.isBlank()) return emptyMap<String, Any>()
+        return runCatching { JsonSlurper().parseText(responseBody) as? Map<*, *> }.getOrNull()
+            ?: error("Google Play $step returned an invalid JSON response.")
     }
 
-    fun json(method: String, url: String, value: Any? = null): Map<*, *> =
-        request(method, url, value?.let { HttpRequest.BodyPublishers.ofString(JsonOutput.toJson(it), Charsets.UTF_8) })
+    private fun errorDetail(body: String): String? {
+        val payload = runCatching { JsonSlurper().parseText(body) as? Map<*, *> }.getOrNull() ?: return null
+        val error = payload["error"]
+        val detail = when (error) {
+            is Map<*, *> -> listOfNotNull(error["status"] as? String, error["message"] as? String)
+            is String -> listOfNotNull(error, payload["error_description"] as? String)
+            else -> return null
+        }.joinToString(": ")
+        val filtered = accessToken?.let { detail.replace(it, "[redacted]") } ?: detail
+        return filtered
+            .replace(Regex("(?is)-----BEGIN [^-]+-----.*?-----END [^-]+-----"), "[redacted]")
+            .replace(Regex("(?i)\\bBearer\\s+[^\\s,;]+"), "Bearer [redacted]")
+            .replace(Regex("\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+"), "[redacted]")
+            .replace(Regex("[\\p{Cntrl}]+"), " ")
+            .trim().take(1200).takeIf { it.isNotBlank() }
+    }
+
+    private fun json(step: String, method: String, url: String, value: Any? = null): Map<*, *> =
+        request(step, method, url, value?.let { HttpRequest.BodyPublishers.ofString(JsonOutput.toJson(it), Charsets.UTF_8) })
 
     fun authenticate(email: String, privateKey: java.security.PrivateKey) {
         fun encoded(value: Any) = Base64.getUrlEncoder().withoutPadding()
@@ -1243,7 +1262,7 @@ class GooglePlayUpload {
             "assertion" to "$input.$signature").entries.joinToString("&") {
                 URLEncoder.encode(it.key, "UTF-8") + "=" + URLEncoder.encode(it.value, "UTF-8")
             }
-        val result = request("POST", "https://oauth2.googleapis.com/token",
+        val result = request("OAuth token exchange", "POST", "https://oauth2.googleapis.com/token",
             HttpRequest.BodyPublishers.ofString(form), "application/x-www-form-urlencoded")
         accessToken = (result["access_token"] as? String)?.takeIf { it.isNotBlank() }
             ?: error("Google OAuth did not return an access token.")
@@ -1251,33 +1270,33 @@ class GooglePlayUpload {
 
     fun upload(bundle: File, packageName: String, track: String, releaseNotes: List<Map<String, String>>): Long {
         val app = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$packageName/edits"
-        val id = (json("POST", app, emptyMap<String, Any>())["id"] as? String)?.takeIf { it.isNotBlank() }
+        val id = (json("create edit", "POST", app, emptyMap<String, Any>())["id"] as? String)?.takeIf { it.isNotBlank() }
             ?: error("Google Play did not return an edit ID.")
         val edit = "$app/${URLEncoder.encode(id, "UTF-8")}"
         var committing = false
         try {
-            val uploaded = request("POST",
+            val uploaded = request("upload AAB", "POST",
                 "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/$packageName/edits/${URLEncoder.encode(id, "UTF-8")}/bundles?uploadType=media",
                 HttpRequest.BodyPublishers.ofFile(bundle.toPath()), "application/octet-stream")
             val code = (uploaded["versionCode"] as? Number)?.toLong()?.takeIf { it > 0 }
                 ?: error("Upload response has no valid versionCode.")
             val trackUrl = "$edit/tracks/${URLEncoder.encode(track, "UTF-8")}"
             // Keep active releases; replace only the previous draft on this track.
-            val current = json("GET", trackUrl)
+            val current = json("read track", "GET", trackUrl)
             val releases = (current["releases"] as? List<*>)?.map {
                 it as? Map<*, *> ?: error("Invalid Google Play track release.")
             }?.filter { it["status"] != "draft" }?.toMutableList() ?: mutableListOf<Map<*, *>>()
             val release = mutableMapOf<String, Any>("versionCodes" to listOf(code.toString()), "status" to "draft")
             if (releaseNotes.isNotEmpty()) release["releaseNotes"] = releaseNotes
             releases.add(release)
-            json("PUT", trackUrl, mapOf("track" to track, "releases" to releases))
-            json("POST", "$edit:validate")
+            json("update track", "PUT", trackUrl, mapOf("track" to track, "releases" to releases))
+            json("validate edit", "POST", "$edit:validate")
             committing = true
-            json("POST", "$edit:commit")
+            json("commit edit", "POST", "$edit:commit")
             return code
         } catch (failure: Exception) {
             if (!committing && !Thread.currentThread().isInterrupted) {
-                runCatching { json("DELETE", edit) }
+                runCatching { json("discard edit", "DELETE", edit) }
             } else if (committing) {
                 System.err.println("Commit was attempted. Check Play Console before retrying; it may have succeeded.")
             }
