@@ -626,6 +626,7 @@ tasks.register("global-bundle") {
     description = "Clean the global module, increment the Android version, build its bundle, and upload it to Google Play."
     finalizedBy("publishGooglePlay")
     doLast {
+        prepareGlobalPlayEnv(workspaceRoot.canonicalFile, project.buildFile.parentFile)
         val androidDir = androidProjectDir
         check(androidDir.resolve("global").isDirectory) { "Global module not found: ${androidDir.resolve("global")}" }
         runAndroidGradle(androidDir, ":global:clean", "--no-daemon", "--console=plain")
@@ -1090,6 +1091,25 @@ tasks.register("deploy") {
         else deployWindowsDistribution(workspaceRoot)
     }
 }
+fun globalPlayEnvFile(root: File, toolsDir: File): File =
+    root.resolve(".env").takeIf { it.isFile } ?: toolsDir.resolve(".env")
+
+fun prepareGlobalPlayEnv(root: File, toolsDir: File) {
+    val envFile = globalPlayEnvFile(root, toolsDir)
+    if (!envFile.exists()) {
+        val sample = toolsDir.resolve(".env-sample")
+        check(sample.isFile) { "Missing build-tools/.env-sample." }
+        sample.copyTo(envFile)
+    }
+    val keyPath = playEnv(envFile)["GOOGLE_PLAY_KEY"]?.takeIf { it.isNotBlank() }
+        ?: error("Missing Google Play key. Set GOOGLE_PLAY_KEY to the key file path in ${envFile.path}.")
+    check(!keyPath.trimStart().startsWith("{")) {
+        "GOOGLE_PLAY_KEY must be a key file path for global-bundle."
+    }
+    val keyFile = playFile(root, keyPath).canonicalFile
+    check(keyFile.isFile) { "Missing Google Play key file: $keyFile." }
+}
+
 fun playEnv(file: File): Map<String, String> {
     check(file.isFile) { "Missing .env. See build-tools/.env-sample." }
     val lines = file.readText(Charsets.UTF_8).removePrefix("\uFEFF").lines()
@@ -1284,8 +1304,8 @@ fun publishPlayBundle(task: org.gradle.api.Task, wear: Boolean) {
     val root = workspaceRoot.canonicalFile
     val manifestFile = androidProjectDir.resolve(if (wear) "wear/manifest.json" else "manifest.json")
     check(manifestFile.isFile) { "Android manifest not found in project root." }
-    val toolsEnv = task.project.buildFile.parentFile.resolve(".env")
-    val envFile = if (wear) toolsEnv else root.resolve(".env").takeIf { it.isFile } ?: toolsEnv
+    val toolsDir = task.project.buildFile.parentFile
+    val envFile = if (wear) toolsDir.resolve(".env") else globalPlayEnvFile(root, toolsDir)
     val env = playEnv(envFile)
     val releaseNotes = playReleaseNotes(root, env["RELEASE_NOTE"]) { task.logger.warn(it) }
     val configuredKey = env["GOOGLE_PLAY_KEY"]?.takeIf { it.isNotBlank() }
