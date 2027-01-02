@@ -242,7 +242,8 @@ tasks.register("clean") {
             androidModules.map { it.toPath().resolve("build") }
         val uwpProjects = uwp.toFile().listFiles()?.filter { project ->
             project.isDirectory && project.listFiles()?.any {
-                it.isFile && it.extension.equals("csproj", ignoreCase = true)
+                it.isFile && (it.extension.equals("vcxproj", ignoreCase = true) ||
+                    it.extension.equals("csproj", ignoreCase = true))
             } == true
         }.orEmpty()
         val uwpOutputs = uwpProjects.flatMap { project ->
@@ -639,6 +640,13 @@ tasks.register("buildUwp") {
     group = "distribution"
     description = "Build the UWP sideload package, create its ZIP, and stage both files in AppPackages."
     doLast {
+        val deployDir = workspaceRoot.resolve("deploy")
+        check(deployDir.isDirectory || deployDir.mkdirs()) { "Cannot create ${deployDir.absolutePath}" }
+        for (name in listOf("uwpzip.txt", "uwp.txt")) {
+            val file = deployDir.resolve(name)
+            if (file.createNewFile()) logger.lifecycle("Created empty deploy/$name")
+            check(file.isFile) { "Not a file: ${file.absolutePath}" }
+        }
         check(System.getProperty("os.name").startsWith("Windows", true)) { "UWP packaging requires Windows." }
         val msbuild = findMsbuild2015()
         val (solution, projectFolder) = findUwpProject(workspaceRoot)
@@ -691,6 +699,7 @@ tasks.register("buildUwp") {
         val process = ProcessBuilder(
             msbuild.absolutePath, solution.absolutePath,
             "/p:Configuration=Release", "/p:VisualStudioVersion=14.0", "/p:Platform=x86",
+            "/p:AppxPackageDir=${packages.toString().replace('\\', '/')}/",
             "/p:AppxBundlePlatforms=x86|x64|ARM", "/p:AppxBundle=Always",
             "/p:UapAppxPackageBuildMode=SideloadOnly", "/p:AppxPackageSigningEnabled=true",
             "/p:GenerateAppxPackageOnBuild=true"
@@ -766,6 +775,10 @@ tasks.register("uwp-deploy") {
     description = "Build the UWP sideload package and upload its ZIP and APPXBUNDLE to VNApps."
     dependsOn("buildUwp")
     doLast {
+        val emptyTokens = listOf("uwpzip.txt", "uwp.txt").filter {
+            workspaceRoot.resolve("deploy/$it").readText(Charsets.UTF_8).isBlank()
+        }
+        check(emptyTokens.isEmpty()) { "Missing UWP tokens: ${emptyTokens.joinToString { "deploy/$it" }}" }
         logger.lifecycle("[4/4] Uploading UWP ZIP and APPXBUNDLE")
         val (zip, bundle) = prepareUwpUploads(workspaceRoot)
         val appId = (JsonSlurper().parse(workspaceRoot.resolve("uwp/manifest.json")) as Map<*, *>)["applicationId"] as String
